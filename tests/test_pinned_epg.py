@@ -201,7 +201,7 @@ class Fakes:
     def epg_lookup(self, rules):
         return list(self.epg_rows)
 
-    def write(self, associations, logger):
+    def write(self, associations, logger, **kwargs):
         self.writes.extend(associations)
         return {"channels_updated": len(associations), "programs_queued": 0}
 
@@ -455,7 +455,8 @@ def test_the_pinned_settings_sit_under_their_own_heading(plugin_module):
         if str(fid).startswith("_section_"):
             break
         under.append(fid)
-    assert under == ["pinned_epg_groups", "pinned_epg_accounts", "pinned_epg_map"]
+    assert under == ["pinned_epg_groups", "pinned_epg_accounts", "pinned_epg_map",
+                     "pinned_autofill_sources", "pinned_autofill_dummy_source"]
 
 
 def test_the_pinned_settings_appear_in_the_034_form_under_the_section(plugin_module):
@@ -464,7 +465,8 @@ def test_the_pinned_settings_appear_in_the_034_form_under_the_section(plugin_mod
     form = epgj.build_form(flat, {}, (), (), ())
     section = [f for f in form if f.get("section") == "_section_pinned"]
     assert {f["id"] for f in section if f.get("type") == "text"} == {
-        "pinned_epg_groups", "pinned_epg_accounts", "pinned_epg_map"}
+        "pinned_epg_groups", "pinned_epg_accounts", "pinned_epg_map", "pinned_autofill_dummy_source"}
+    assert "pinned_autofill_source_list" in {f["id"] for f in section if f.get("type") == "multiselect"}
 
 
 def test_the_manifest_declares_the_pinned_settings_like_the_class(manifest, plugin_module):

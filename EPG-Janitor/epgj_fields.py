@@ -7,7 +7,7 @@ a field of a type they do not know, with only a log warning. So the plugin keeps
 its flat form in ``Plugin.fields``, which every version reads, and builds the
 0.34 copy here for ``Plugin.get_fields``, which only 0.34 and later call.
 
-Seven settings are drawn under NEW ids in the 0.34 form (``LIST_SETTINGS`` and
+Eight settings are drawn under NEW ids in the 0.34 form (``LIST_SETTINGS`` and
 ``TABLE_SETTINGS``), because a multiselect or table needs a list value and a
 stored text value under the same id would break the form. The old text setting
 keeps its id: 0.33 still edits it, and ``legacy_settings`` writes the new value
@@ -38,7 +38,10 @@ LIST_SETTINGS = {
     "ignore_group_list": "ignore_groups",
     "epg_source_list": "epg_sources_to_match",
     "heal_fallback_source_list": "heal_fallback_sources",
+    "pinned_autofill_source_list": "pinned_autofill_sources",
 }
+# Pick lists whose value is EPG source ids (labelled "id - name").
+SOURCE_ID_LISTS = frozenset(("watchdog_exclude_source_list", "pinned_autofill_source_list"))
 # Pick lists that take * and ? wildcards: new id -> (name list, noun for labels).
 # Group names match case-sensitively when written without a wildcard and source
 # names case-insensitively (wildcard_match.expand_patterns, ci_plain).
@@ -103,6 +106,10 @@ NEW_FIELDS = {
     "watchdog_exclude_source_list": {
         "label": "Excluded EPG Sources",
         "help_text": "EPG sources the watchdog must never touch. The list is read when the plugin loads: after adding a source, press the refresh control on the Plugins page to see it here.",
+    },
+    "pinned_autofill_source_list": {
+        "label": "Auto-fill Guide Sources",
+        "help_text": "EPG sources the pinned auto-fill may take a guide from. Leave empty to turn the auto-fill off. A pinned channel with no map rule gets a guide only when exactly one entry in these sources has the same name after tags are removed, comes from a source whose name carries the channel's country code, and lists programmes in the next 24 hours. HD and SD twins are accepted only when they list the same programmes. A source whose cached guide file is over 600 MB is not read. The list is read when the plugin loads: after adding a source, press the refresh control on the Plugins page to see it here.",
     },
     "custom_aliases_rows": {
         "label": "Custom Channel Aliases",
@@ -435,7 +442,7 @@ def pick_list_fields(flat_fields, settings=None, profile_names=(), sources=(), g
             })
             continue
 
-        if new_id == "watchdog_exclude_source_list":
+        if new_id in SOURCE_ID_LISTS:
             default = _exclude_ids(old_value)
             stored = _exclude_ids(_stored_list(settings, new_id) or [])
             out.append({

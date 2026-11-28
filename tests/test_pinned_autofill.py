@@ -1,0 +1,441 @@
+"""Automatic guide fill for pinned channels that have no map rule (Phase 2 of the Hot plan).
+
+Why it exists: channel group Hot (2008) is rebuilt from a trending M3U list on every refresh,
+so a hand-written pinned map cannot keep up with its names. The auto-fill gives a regular
+channel (not an event, not a 24/7 loop) a real guide when exactly one guide entry fits,
+and leaves the channel on its dummy guide otherwise.
+
+Every rule here fails toward "leave the channel alone": an exact match key only, a country
+check before the tie rule, a tie accepted only when every tied entry lists the same
+programmes, no Pacific or West feed unless the channel says so, at least one programme
+ending after now, and only a channel whose guide is empty or the one replaceable dummy
+source. Never resolve a tie by preferring the plain name: the plain Sky Sports F1 entry
+carried only a placeholder while its HD twin carried the real schedule (measured 2026-11-27).
+
+The pure rules in pinned_autofill.py are tested with plain dicts; guide_listings.py is tested
+against small XMLTV files written to a temporary folder.
+"""
+import gzip
+import importlib
+import json
+import logging
+from datetime import datetime, timezone
+from unittest.mock import MagicMock
+
+import pytest
+from conftest import build_bare_plugin
+
+NOW = datetime(2026, 11, 28, 19, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(scope="session")
+def auto(plugin_module):
+    return importlib.import_module(plugin_module.__name__ + ".pinned_autofill")
+
+
+@pytest.fixture(scope="session")
+def listings_mod(plugin_module):
+    return importlib.import_module(plugin_module.__name__ + ".guide_listings")
+
+
+@pytest.fixture(scope="session")
+def normalize(plugin_module):
+    fuzzy = importlib.import_module(plugin_module.__name__ + ".fuzzy_matcher")
+    pinned = importlib.import_module(plugin_module.__name__ + ".pinned_epg")
+    matcher = fuzzy.FuzzyMatcher(plugin_dir=None)
+    return lambda name: matcher.normalize_name(name, **pinned.MATCH_FLAGS)
+
+
+SHOW = (("11-28 17:00", "Live: College Football"), ("11-28 20:30", "SportsCentre"))
+OTHER = (("11-28 17:00", "Placeholder: in HD on 507"),)
+
+
+def _entry(eid, name, source_id, source_name, tvg_id=None):
+    return {"id": eid, "name": name, "tvg_id": tvg_id or f"t{eid}",
+            "source_id": source_id, "source_name": source_name}
+
+
+def _chan(cid, name, epg_id=None, source_id=None, source_type=None):
+    return {"id": cid, "name": name, "epg_id": epg_id, "epg_label": "",
+            "epg_source_id": source_id, "epg_source_type": source_type}
+
+
+def _decide(auto, normalize, channel, entries, listings, replace_source: int | None = 50):
+    index = auto.build_index(entries, normalize)
+    return auto.decide(channel, index, lambda e: listings.get(e["id"]), normalize,
+                       replace_source_id=replace_source)
+
+
+# --------------------------------------------------------------------------- #
+# Country prefix
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("name, code, rest", [
+    ("CA TSN1 (FHD) (D)", "CA", "TSN1 (FHD) (D)"),
+    ("CA: TSN 4", "CA", "TSN 4"),
+    ("UK: Sky Sports F1", "UK", "Sky Sports F1"),
+    ("(NZ) SKY Sport 1 (D)", "NZ", "SKY Sport 1 (D)"),
+    ("PT: SPORT TV 5 FHD", "PT", "SPORT TV 5 FHD"),
+    ("12 CA CP24 (P)", "CA", "CP24 (P)"),
+    ("GB: BBC One", "UK", "BBC One"),
+])
+def test_an_allowlisted_country_code_is_read_with_or_without_a_colon(auto, name, code, rest):
+    assert auto.channel_country(name) == (code, rest)
+
+
+@pytest.mark.parametrize("name", ["CNN International", "TSN 3", "USA Network", "CAPITAL TV", "CA", "UK:"])
+def test_a_first_word_that_is_not_a_country_code_is_left_alone(auto, name):
+    code, rest = auto.channel_country(name)
+    assert code is None
+    assert rest == name.strip()
+
+
+def test_the_prefix_without_a_colon_now_reaches_the_plain_channel_key(auto, normalize):
+    assert auto.autofill_key("CA TSN1 (FHD) (D)", normalize) == auto.autofill_key("TSN 1", normalize)
+    assert auto.autofill_key("CA TSN1 (HD) (D)", normalize) == "tsn 1"
+
+
+@pytest.mark.parametrize("source_name, code", [
+    ("epgshare-CA", "CA"), ("guru-UK", "UK"), ("guru-US", "US"), ("guru-USLocals", "US"),
+    ("epg.pw-GB", "UK"), ("ipt", None), ("ECM Managed Dummy", None), ("Plex", None),
+])
+def test_the_source_country_is_read_from_its_name(auto, source_name, code):
+    assert auto.source_country(source_name) == code
+
+
+# --------------------------------------------------------------------------- #
+# The decision for one channel
+# --------------------------------------------------------------------------- #
+
+def test_a_unique_exact_entry_with_listings_is_filled(auto, normalize):
+    row = _decide(auto, normalize, _chan(1, "CA: Sportsnet Ontario", 7, 50, "dummy"),
+                  [_entry(422956, "Sportsnet Ontario", 51, "epgshare-CA")], {422956: SHOW})
+    assert row["outcome"] == "auto_fill"
+    assert row["target_epg_id"] == 422956
+
+
+def test_an_identical_tie_is_accepted_and_picks_the_lowest_id(auto, normalize):
+    entries = [_entry(423077, "TSN 3 HD", 51, "epgshare-CA"), _entry(422510, "TSN 3", 51, "epgshare-CA")]
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 3", None), entries, {422510: SHOW, 423077: SHOW})
+    assert row["outcome"] == "auto_fill"
+    assert row["target_epg_id"] == 422510
+
+
+def test_a_tie_with_one_placeholder_entry_is_skipped(auto, normalize):
+    entries = [_entry(205797, "Sky Sports F1", 35, "guru-UK"), _entry(205798, "Sky Sports F1 HD", 35, "guru-UK")]
+    row = _decide(auto, normalize, _chan(1, "UK: Sky Sports F1"), entries, {205797: OTHER, 205798: SHOW})
+    assert row["outcome"] == "auto_tie_skipped"
+    assert row["target_epg_id"] is None
+
+
+def test_the_country_check_runs_before_the_tie_rule(auto, normalize):
+    entries = [_entry(422503, "CNN HD", 51, "epgshare-CA"), _entry(205900, "CNN", 35, "guru-UK"),
+               _entry(205901, "CNN HD", 35, "guru-UK")]
+    row = _decide(auto, normalize, _chan(1, "CA: CNN"), entries,
+                  {422503: SHOW, 205900: OTHER, 205901: OTHER})
+    assert row["outcome"] == "auto_fill"
+    assert row["target_epg_id"] == 422503
+
+
+def test_a_source_with_no_country_is_dropped_for_a_channel_with_one(auto, normalize):
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1"), [_entry(9, "TSN 1", 48, "ipt")], {9: SHOW})
+    assert row["outcome"] == "auto_no_match"
+
+
+def test_a_pacific_or_west_feed_is_refused_unless_the_channel_says_so(auto, normalize):
+    entries = [_entry(1, "HBO (W)", 34, "guru-US")]
+    assert _decide(auto, normalize, _chan(1, "US: HBO"), entries, {1: SHOW})["outcome"] == "auto_no_match"
+    entries = [_entry(2, "HBO Pacific", 34, "guru-US")]
+    assert _decide(auto, normalize, _chan(1, "US: HBO Pacific"), entries, {2: SHOW})["outcome"] == "auto_fill"
+
+
+def test_an_entry_with_no_programme_after_now_is_not_used(auto, normalize):
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1"),
+                  [_entry(422869, "TSN 1", 51, "epgshare-CA")], {422869: ()})
+    assert row["outcome"] == "auto_no_listings"
+
+
+def test_an_entry_whose_listings_could_not_be_read_is_not_used(auto, normalize):
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1"),
+                  [_entry(422869, "TSN 1", 51, "epgshare-CA")], {})
+    assert row["outcome"] == "auto_no_listings"
+
+
+def test_a_near_name_does_not_match(auto, normalize):
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1 Extra"),
+                  [_entry(422869, "TSN 1", 51, "epgshare-CA")], {422869: SHOW})
+    assert row["outcome"] == "auto_no_match"
+
+
+def test_a_channel_on_the_replaceable_dummy_or_no_guide_is_eligible(auto, normalize):
+    entries = [_entry(422869, "TSN 1", 51, "epgshare-CA")]
+    for chan in (_chan(1, "CA: TSN 1"), _chan(1, "CA: TSN 1", 77, 50, "dummy")):
+        assert _decide(auto, normalize, chan, entries, {422869: SHOW})["outcome"] == "auto_fill"
+
+
+def test_a_channel_on_another_dummy_source_is_never_touched(auto, normalize):
+    # Source 18 is Event Channel Managarr's managed dummy: it must never be overwritten.
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1", 88, 18, "dummy"),
+                  [_entry(422869, "TSN 1", 51, "epgshare-CA")], {422869: SHOW})
+    assert row["outcome"] == "auto_other_dummy"
+    assert row["target_epg_id"] is None
+
+
+def test_a_channel_with_a_real_guide_is_left_alone(auto, normalize):
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1", 5, 35, "xmltv"),
+                  [_entry(422869, "TSN 1", 51, "epgshare-CA")], {422869: SHOW})
+    assert row["outcome"] == "auto_has_guide"
+
+
+def test_with_no_replaceable_dummy_only_channels_without_a_guide_are_eligible(auto, normalize):
+    entries = [_entry(422869, "TSN 1", 51, "epgshare-CA")]
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1", 77, 50, "dummy"), entries, {422869: SHOW},
+                  replace_source=None)
+    assert row["outcome"] == "auto_other_dummy"
+    row = _decide(auto, normalize, _chan(1, "CA: TSN 1"), entries, {422869: SHOW}, replace_source=None)
+    assert row["outcome"] == "auto_fill"
+
+
+# --------------------------------------------------------------------------- #
+# Reading listings from a cached XMLTV file
+# --------------------------------------------------------------------------- #
+
+def _xmltv(programmes):
+    body = "".join(
+        f'<programme start="{s}" stop="{e}" channel="{c}"><title>{t}</title></programme>'
+        for c, s, e, t in programmes)
+    return f'<?xml version="1.0"?><tv><channel id="TSN.3.ca2"/>{body}</tv>'
+
+
+def test_listings_are_the_programmes_overlapping_the_next_24_hours(listings_mod, tmp_path):
+    path = tmp_path / "51.xml"
+    path.write_text(_xmltv([
+        ("TSN.3.ca2", "20261128170000 +0000", "20261128203000 +0000", "Live: College Football"),
+        ("TSN.3.ca2", "20261128120000 +0000", "20261128150000 +0000", "Ended before now"),
+        ("TSN.3.ca2", "20261130120000 +0000", "20261130150000 +0000", "Beyond 24 hours"),
+        ("TSN.3.ca2", "20261128150000 -0500", "20261128160000 -0500", "Offset: 20:00 UTC"),
+        ("Other.ca2", "20261128170000 +0000", "20261128203000 +0000", "Not asked for"),
+    ]), encoding="utf-8")
+    reader = listings_mod.ListingsReader(max_bytes=10_000_000, logger=logging.getLogger("t"))
+    got = reader.listings(str(path), {"TSN.3.ca2", "Missing.ca2"}, NOW)
+    assert got["TSN.3.ca2"] == (("20261128170000", "Live: College Football"),
+                                ("20261128200000", "Offset: 20:00 UTC"))
+    assert got["Missing.ca2"] == ()
+    assert "Other.ca2" not in got
+
+
+def test_a_gzipped_cached_file_is_read(listings_mod, tmp_path):
+    path = tmp_path / "51.xml"
+    path.write_bytes(gzip.compress(_xmltv([
+        ("TSN.3.ca2", "20261128170000 +0000", "20261128203000 +0000", "Show")]).encode()))
+    reader = listings_mod.ListingsReader(max_bytes=10_000_000, logger=logging.getLogger("t"))
+    assert reader.listings(str(path), {"TSN.3.ca2"}, NOW)["TSN.3.ca2"] == (("20261128170000", "Show"),)
+
+
+def test_a_file_over_the_size_cap_is_not_read_and_gives_no_listings(listings_mod, tmp_path):
+    path = tmp_path / "34.xml"
+    path.write_text(_xmltv([("A", "20261128170000 +0000", "20261128203000 +0000", "Show")]), encoding="utf-8")
+    reader = listings_mod.ListingsReader(max_bytes=10, logger=MagicMock())
+    assert reader.listings(str(path), {"A"}, NOW) is None
+
+
+def test_a_missing_or_broken_file_gives_no_listings(listings_mod, tmp_path):
+    reader = listings_mod.ListingsReader(max_bytes=10_000_000, logger=MagicMock())
+    assert reader.listings(str(tmp_path / "nope.xml"), {"A"}, NOW) is None
+    bad = tmp_path / "bad.xml"
+    bad.write_text("<tv><programme", encoding="utf-8")
+    assert reader.listings(str(bad), {"A"}, NOW) is None
+
+
+def test_a_second_read_of_an_unchanged_file_uses_the_cache(listings_mod, tmp_path, monkeypatch):
+    path = tmp_path / "51.xml"
+    path.write_text(_xmltv([("A", "20261128170000 +0000", "20261128203000 +0000", "Show")]), encoding="utf-8")
+    reader = listings_mod.ListingsReader(max_bytes=10_000_000, logger=logging.getLogger("t"))
+    first = reader.listings(str(path), {"A"}, NOW)
+    monkeypatch.setattr(listings_mod, "_parse", lambda *a, **k: pytest.fail("parsed twice"))
+    assert reader.listings(str(path), {"A"}, NOW) == first
+
+
+# --------------------------------------------------------------------------- #
+# The apply and preview actions with the auto-fill on
+# --------------------------------------------------------------------------- #
+
+class Seams:
+    def __init__(self, channels, entries, listings, sources):
+        self.channels = channels
+        self.entries = entries
+        self.listings = listings
+        self.sources = sources
+        self.writes = []
+
+    def write(self, associations, logger, skip_current_parse=False):
+        self.writes.extend(associations)
+        return {"channels_updated": len(associations), "programs_queued": 0}
+
+
+def _settings(pinned_map=None, sources="51, 35", dummy="50"):
+    return {"pinned_epg_groups": "Hot", "pinned_epg_accounts": "ipt-hot",
+            "pinned_epg_map": json.dumps(pinned_map or {}),
+            "pinned_autofill_sources": sources, "pinned_autofill_dummy_source": dummy}
+
+
+@pytest.fixture
+def inst(bare_plugin, plugin_impl, monkeypatch, tmp_path):
+    bare_plugin.fuzzy_matcher = plugin_impl.FuzzyMatcher(plugin_dir=None)
+    bare_plugin._report_usage = MagicMock()
+    monkeypatch.setattr(plugin_impl.PluginConfig, "RESULTS_FILE", str(tmp_path / "results.json"),
+                        raising=False)
+    return bare_plugin
+
+
+@pytest.fixture
+def seams(inst, monkeypatch):
+    def install(channels, entries=(), listings=None, sources=None, epg_rows=()):
+        seam = Seams(list(channels), list(entries), dict(listings or {}),
+                     sources if sources is not None else {51: ("epgshare-CA", True), 35: ("guru-UK", True)})
+        monkeypatch.setattr(inst, "_pinned_channel_scope", lambda s, lg: list(seam.channels))
+        monkeypatch.setattr(inst, "_pinned_epg_lookup", lambda rules: list(epg_rows))
+        monkeypatch.setattr(inst, "_autofill_sources", lambda ids, lg: {
+            i: seam.sources[i] for i in ids if i in seam.sources})
+        monkeypatch.setattr(inst, "_autofill_entries", lambda ids: [
+            e for e in seam.entries if e["source_id"] in ids])
+        monkeypatch.setattr(inst, "_autofill_listings_lookup", lambda entries, lg, now=None: (
+            lambda e: seam.listings.get(e["id"])))
+        monkeypatch.setattr(inst, "_batch_set_epg", seam.write)
+        monkeypatch.setattr(inst, "_trigger_frontend_refresh", lambda s, lg: True)
+        return seam
+    return install
+
+
+HOT = [
+    _chan(1, "CA: TSN 3", 7001, 50, "dummy"),
+    _chan(2, "UK: Sky Sports F1", 7002, 50, "dummy"),
+    _chan(3, "CA: TSN 1", 9001, 18, "dummy"),
+    _chan(4, "NHL: Leafs @ Habs (11.28 7:00PM ET)", 7004, 50, "dummy"),
+]
+ENTRIES = [
+    _entry(422510, "TSN 3", 51, "epgshare-CA"), _entry(423077, "TSN 3 HD", 51, "epgshare-CA"),
+    _entry(205797, "Sky Sports F1", 35, "guru-UK"), _entry(205798, "Sky Sports F1 HD", 35, "guru-UK"),
+    _entry(422869, "TSN 1", 51, "epgshare-CA"),
+]
+LISTINGS = {422510: SHOW, 423077: SHOW, 205797: OTHER, 205798: SHOW, 422869: SHOW}
+
+
+def test_apply_fills_only_the_safe_channel_and_never_the_other_dummy(inst, seams):
+    seam = seams(HOT, ENTRIES, LISTINGS)
+    log = MagicMock()
+    result = inst.apply_pinned_epg_action(_settings(), log)
+    assert seam.writes == [{"channel_id": 1, "epg_data_id": 422510}]
+    assert "error" not in result
+    assert "auto-filled 1" in result["message"]
+
+
+def test_a_channel_on_another_dummy_logs_one_warning(inst, seams):
+    seams(HOT, ENTRIES, LISTINGS)
+    log = MagicMock()
+    inst.apply_pinned_epg_action(_settings(), log)
+    warnings = [c.args[0] for c in log.warning.call_args_list]
+    assert len([w for w in warnings if "another dummy guide" in w]) == 1
+    assert any("CA: TSN 1" in w and "source 18" in w for w in warnings)
+
+
+def test_each_automatic_assignment_logs_one_info_line(inst, seams):
+    seams(HOT, ENTRIES, LISTINGS)
+    log = MagicMock()
+    inst.apply_pinned_epg_action(_settings(), log)
+    lines = [c.args[0] for c in log.info.call_args_list if "auto-filled" in c.args[0].lower()
+             and "422510" in c.args[0]]
+    assert len(lines) == 1
+    assert "CA: TSN 3" in lines[0]
+
+
+def test_a_map_rule_wins_over_the_auto_fill(inst, seams):
+    seam = seams(HOT, ENTRIES, LISTINGS,
+                 epg_rows=[{"id": 423077, "tvg_id": "t423077", "source_id": 51, "source_name": "epgshare-CA"}])
+    inst.apply_pinned_epg_action(_settings(pinned_map={"TSN 3": 423077}), MagicMock())
+    assert seam.writes == [{"channel_id": 1, "epg_data_id": 423077}]
+
+
+def test_a_broken_map_writes_nothing_even_with_auto_fill_on(inst, seams):
+    seam = seams(HOT, ENTRIES, LISTINGS)
+    settings = _settings()
+    settings["pinned_epg_map"] = "{not json"
+    result = inst.apply_pinned_epg_action(settings, MagicMock())
+    assert seam.writes == []
+    assert result["message"] and result["error"]
+
+
+def test_auto_fill_off_with_no_map_changes_nothing(inst, seams):
+    seam = seams(HOT, ENTRIES, LISTINGS)
+    result = inst.apply_pinned_epg_action(_settings(sources=""), MagicMock())
+    assert seam.writes == []
+    assert "nothing was changed" in result["message"]
+
+
+def test_a_deleted_or_inactive_pool_source_is_skipped_with_a_warning(inst, seams):
+    seam = seams(HOT, ENTRIES, LISTINGS, sources={51: ("epgshare-CA", True), 35: ("guru-UK", False)})
+    log = MagicMock()
+    inst.apply_pinned_epg_action(_settings(sources="51, 35, 99"), log)
+    warnings = " ".join(c.args[0] for c in log.warning.call_args_list)
+    assert "99" in warnings and "35" in warnings
+    assert seam.writes == [{"channel_id": 1, "epg_data_id": 422510}]
+
+
+def test_the_preview_lists_auto_fill_rows_and_writes_nothing(inst, seams, plugin_impl, tmp_path):
+    seam = seams(HOT, ENTRIES, LISTINGS)
+    inst.EXPORTS_DIR = str(tmp_path)
+    inst._prune_after_export = MagicMock()
+    inst._generate_csv_header_comments = lambda *a, **k: ["# test"]
+    result = inst.preview_pinned_epg_action(_settings(), MagicMock())
+    assert seam.writes == []
+    text = open(result["file_path"], encoding="utf-8").read()
+    assert "auto_fill" in text and "auto_tie_skipped" in text and "auto_other_dummy" in text
+
+
+def test_a_second_apply_while_one_runs_does_nothing(inst, seams, plugin_impl):
+    seam = seams(HOT, ENTRIES, LISTINGS)
+    if not plugin_impl._apply_lock_supported():
+        pytest.skip("no fcntl on this platform; the lock is a no-op here")
+    with plugin_impl._pinned_apply_lock(inst._pinned_lock_path()) as held:
+        assert held
+        result = inst.apply_pinned_epg_action(_settings(), MagicMock())
+    assert seam.writes == []
+    assert "already running" in result["message"]
+
+
+# --------------------------------------------------------------------------- #
+# Declarations
+# --------------------------------------------------------------------------- #
+
+def test_the_auto_fill_settings_sit_in_the_pinned_section(plugin_module):
+    ids = [f.get("id") for f in build_bare_plugin(plugin_module).fields]
+    start = ids.index("_section_pinned")
+    under = []
+    for fid in ids[start + 1:]:
+        if str(fid).startswith("_section_"):
+            break
+        under.append(fid)
+    assert under == ["pinned_epg_groups", "pinned_epg_accounts", "pinned_epg_map",
+                     "pinned_autofill_sources", "pinned_autofill_dummy_source"]
+
+
+def test_the_manifest_declares_the_auto_fill_settings_like_the_class(manifest, plugin_module):
+    class_by_id = {f["id"]: f for f in build_bare_plugin(plugin_module).fields}
+    manifest_by_id = {f["id"]: f for f in manifest["fields"]}
+    for fid in ("pinned_autofill_sources", "pinned_autofill_dummy_source"):
+        assert manifest_by_id[fid] == class_by_id[fid]
+
+
+def test_the_034_form_offers_the_pool_as_a_source_pick_list(plugin_module):
+    epgj = importlib.import_module(plugin_module.__name__ + ".epgj_fields")
+    flat = build_bare_plugin(plugin_module).fields
+    form = epgj.build_form(flat, {"pinned_autofill_sources": "51, 99"}, (),
+                           [(51, "epgshare-CA"), (35, "guru-UK")], ())
+    field = next(f for f in form if f.get("id") == "pinned_autofill_source_list")
+    assert field["type"] == "multiselect"
+    assert field["default"] == ["51", "99"]
+    values = {o["value"]: o["label"] for o in field["options"]}
+    assert values["51"] == "51 - epgshare-CA"
+    assert values["99"] == "99 - (not found)"
+    assert epgj.legacy_settings({"pinned_autofill_source_list": ["51", "35"]})[
+        "pinned_autofill_sources"] == "51, 35"

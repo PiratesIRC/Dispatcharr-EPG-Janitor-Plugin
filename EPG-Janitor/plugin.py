@@ -4,11 +4,13 @@ Scans for channels with EPG assignments but no program data
 Auto-matches EPG to channels using OTA and regular channel data
 """
 
+import contextlib
 import csv
 import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
@@ -28,7 +30,16 @@ from django.db import transaction
 from django.db.models import Max, Q
 from django.utils import timezone
 
-from . import epg_watchdog, epgj_fields, notification_text, pinned_epg, progress_status, wildcard_match
+from . import (
+    epg_watchdog,
+    epgj_fields,
+    guide_listings,
+    notification_text,
+    pinned_autofill,
+    pinned_epg,
+    progress_status,
+    wildcard_match,
+)
 from .aliases import CHANNEL_ALIASES
 
 # Import fuzzy matcher module
@@ -40,8 +51,57 @@ try:
 except ImportError:  # loaded as a bare module, as the test harness allows
     import storage
 
+try:
+    import fcntl
+except ImportError:  # Windows: tests only; the container is Linux
+    fcntl = None
+
 # Setup logging
 LOGGER = logging.getLogger("plugins.epg_janitor")
+
+# The pinned auto-fill never reads a cached guide file larger than this. Two guru files
+# measured 3.2 and 3.4 GB on 2026-11-28; the sources that matched Hot channels were 68
+# and 296 MB.
+AUTOFILL_MAX_FILE_BYTES = 600_000_000
+DEFAULT_CACHED_EPG_DIR = "/app/media/cached_epg"
+_listings_reader = None
+
+
+def _get_listings_reader():
+    """One ListingsReader per process, so its cache outlives a single run."""
+    global _listings_reader
+    if _listings_reader is None:
+        _listings_reader = guide_listings.ListingsReader(AUTOFILL_MAX_FILE_BYTES, LOGGER)
+    return _listings_reader
+
+
+def _apply_lock_supported():
+    return fcntl is not None
+
+
+@contextlib.contextmanager
+def _pinned_apply_lock(path):
+    """Yields True when this process holds the cross-process apply lock, else False.
+
+    Two m3u_refresh events can run on two Celery worker processes at once. Without
+    fcntl (Windows, tests only) it always yields True."""
+    if fcntl is None:
+        yield True
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    handle = open(path, "a+")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 # Set once the rollout progress mirror has logged a failure in this process (see _publish_progress).
 _progress_mirror_warned = False
 
@@ -327,6 +387,8 @@ class Plugin:
         {"id": "pinned_epg_map", "label": "Pinned EPG Map (JSON)", "type": "text", "default": "",
          "placeholder": "{\"NBC Columbia\": 17, \"CityTV Toronto\": {\"tvg_id\": \"CityTV.ca\", \"source\": \"guru-CA\"}}",
          "help_text": "JSON object of channel name to rule. A rule is an EPG entry id (a number), {\"epg_data_id\": N}, or {\"tvg_id\": \"...\", \"source\": \"optional source name or id\"}. A tvg_id held by more than one source needs the source. A malformed map is an error and changes nothing."},
+        {"id": "pinned_autofill_sources", "label": "Auto-fill Guide Sources", "type": "text", "default": "", "placeholder": "e.g. 51, 35", "help_text": "Comma-separated EPG source IDs. When set, a pinned channel with no map rule gets a guide automatically, but only when exactly one entry in these sources has the same name after tags are removed, comes from a source whose name carries the channel's country code, and lists programmes in the next 24 hours. HD and SD twins are accepted only when they list the same programmes. Empty turns the auto-fill off. A source whose cached guide file is over 600 MB is not read."},
+        {"id": "pinned_autofill_dummy_source", "label": "Auto-fill May Replace Dummy Source ID", "type": "text", "default": "", "placeholder": "e.g. 50", "help_text": "The ID of the dummy EPG source the auto channel sync puts on the pinned channels. The auto-fill writes only to a channel with no guide or a guide from this source. A channel on any other dummy source is left alone and named in a warning in the log. Empty means only channels with no guide are filled."},
         {"id": "_section_watchdog", "label": "EPG Freshness Watchdog", "type": "info",
          "description": "An optional background job. Every few hours it checks each active EPG source and, if one is errored or its guide is about to run dry, triggers Dispatcharr's own refresh and records what it did as a System Event. It never edits channels. It is off by default, and turning it on is not enough on its own: click ✅ Validate once afterwards, which is what arms the schedule."},
         {"id": "watchdog_enabled", "label": "Enable Scheduled Watchdog", "type": "boolean", "default": False,
@@ -1964,7 +2026,7 @@ class Plugin:
         """Fetch all EPG sources via Django ORM."""
         return list(EPGSource.objects.all().values('id', 'name', 'priority', 'is_active'))
 
-    def _batch_set_epg(self, associations, logger):
+    def _batch_set_epg(self, associations, logger, skip_current_parse=False):
         """Set EPG data on channels via Django ORM.
 
         Args:
@@ -1995,6 +2057,17 @@ class Plugin:
             with transaction.atomic():
                 Channel.objects.bulk_update(to_update, ['epg_data_id'])
         logger.info(f"{PLUGIN_NAME}: Batch set EPG for {len(to_update)} channels")
+        if skip_current_parse and changed_epg_ids:
+            # Dispatcharr re-parses every id it is given (2 min each on a large guru
+            # file); an entry that already has programmes ending after now needs none.
+            try:
+                current = set(ProgramData.objects.filter(
+                    epg_id__in=changed_epg_ids, end_time__gt=timezone.now()
+                ).values_list("epg_id", flat=True).distinct())
+                changed_epg_ids -= current
+            except Exception as e:
+                logger.warning(f"{PLUGIN_NAME}: Could not check existing programmes ({e}); "
+                               f"queueing the parse for every newly assigned entry")
         queued = self._queue_program_parse(changed_epg_ids, logger)
         return {'channels_updated': len(to_update), 'programs_queued': queued}
 
@@ -3257,11 +3330,17 @@ class Plugin:
         parser as Channel Groups, so wildcards and the no-match error behave alike."""
         scoped = {"selected_groups": str(settings.get("pinned_epg_groups") or ""),
                   "ignore_groups": "", "channel_profile_name": ""}
-        query = Channel.objects.select_related("epg_data")
+        query = Channel.objects.select_related("epg_data", "epg_data__epg_source")
         query, _, _ = self._validate_and_filter_groups(scoped, logger, query)
-        return [{"id": ch.id, "name": ch.name, "epg_id": ch.epg_data_id,
-                 "epg_label": ch.epg_data.name if ch.epg_data else ""}
-                for ch in query]
+        out = []
+        for ch in query:
+            epg = ch.epg_data
+            source = epg.epg_source if epg else None
+            out.append({"id": ch.id, "name": ch.name, "epg_id": ch.epg_data_id,
+                        "epg_label": epg.name if epg else "",
+                        "epg_source_id": epg.epg_source_id if epg else None,
+                        "epg_source_type": source.source_type if source else None})
+        return out
 
     def _pinned_epg_lookup(self, rules):
         """The EPG entries the rules name, by id or by tvg_id, as dicts."""
@@ -3274,16 +3353,109 @@ class Plugin:
                  "source_name": e.epg_source.name if e.epg_source else ""}
                 for e in query]
 
-    def _pinned_plan(self, settings, logger):
-        """Shared by the preview and the apply. Returns (rules, rows, summary, associations).
+    @staticmethod
+    def _autofill_settings(settings):
+        """(pool source ids, replaceable dummy source id or None). Raises ValueError
+        when either setting holds something other than whole numbers."""
+        ids = []
+        for part in epgj_fields.split_list(settings.get("pinned_autofill_sources", "")):
+            if not part.isdigit():
+                raise ValueError(f"Auto-fill Guide Sources must be EPG source ID numbers; '{part}' is not one.")
+            if int(part) not in ids:
+                ids.append(int(part))
+        raw = str(settings.get("pinned_autofill_dummy_source") or "").strip()
+        if raw and not raw.isdigit():
+            raise ValueError(f"Auto-fill May Replace Dummy Source ID must be one EPG source ID number; '{raw}' is not.")
+        return ids, (int(raw) if raw else None)
 
-        Raises ValueError with the operator-facing reason when the settings cannot be used."""
+    def _autofill_sources(self, ids, logger):
+        """{id: (name, usable)} for the pool ids that exist. Usable means active and not dummy."""
+        return {row["id"]: (row["name"], bool(row["is_active"]) and row["source_type"] != "dummy")
+                for row in EPGSource.objects.filter(id__in=ids).values("id", "name", "is_active", "source_type")}
+
+    def _autofill_entries(self, source_ids):
+        """Every guide entry in the given sources, as dicts."""
+        return [{"id": row["id"], "name": row["name"], "tvg_id": row["tvg_id"],
+                 "source_id": row["epg_source_id"], "source_name": row["epg_source__name"]}
+                for row in EPGData.objects.filter(epg_source_id__in=source_ids).values(
+                    "id", "name", "tvg_id", "epg_source_id", "epg_source__name")]
+
+    @staticmethod
+    def _cached_guide_path(source):
+        for path in (getattr(source, "extracted_file_path", None), getattr(source, "file_path", None)):
+            if path and os.path.isfile(path):
+                return path
+        return os.path.join(DEFAULT_CACHED_EPG_DIR, f"{source.id}.xml")
+
+    def _autofill_listings_lookup(self, entries, logger, now=None):
+        """A function entry -> listings tuple, () or None, reading only the files and
+        the tvg_ids the given entries need."""
+        now = now or timezone.now()
+        by_source = {}
+        for entry in entries:
+            if entry.get("tvg_id"):
+                by_source.setdefault(entry["source_id"], set()).add(entry["tvg_id"])
+        reader = _get_listings_reader()
+        reader.logger = logger
+        results = {}
+        for source in EPGSource.objects.filter(id__in=list(by_source)):
+            started = time.monotonic()
+            results[source.id] = reader.listings(self._cached_guide_path(source), by_source[source.id], now)
+            logger.info(f"{PLUGIN_NAME}: Pinned EPG auto-fill read listings for "
+                        f"{len(by_source[source.id])} entries from source {source.id} "
+                        f"in {time.monotonic() - started:.1f} s")
+
+        def lookup(entry):
+            found = results.get(entry.get("source_id"))
+            if found is None or not entry.get("tvg_id"):
+                return None
+            return found.get(entry["tvg_id"])
+        return lookup
+
+    def _pinned_autofill(self, settings, logger, channels, rows, pool_ids, replace_id):
+        """Fill the auto-fill fields of every row the map left unmatched. Changes rows in place."""
+        sources = self._autofill_sources(pool_ids, logger)
+        missing = [i for i in pool_ids if i not in sources]
+        unusable = [i for i in pool_ids if i in sources and not sources[i][1]]
+        if missing:
+            logger.warning(f"{PLUGIN_NAME}: Pinned EPG auto-fill skips source ID(s) that do not exist: "
+                           f"{', '.join(map(str, missing))}")
+        if unusable:
+            logger.warning(f"{PLUGIN_NAME}: Pinned EPG auto-fill skips inactive or dummy source(s): "
+                           + ", ".join(f"{i} {sources[i][0]}" for i in unusable))
+        usable = [i for i in pool_ids if i in sources and sources[i][1]]
+        normalize = self._pinned_normalize
+        entries = self._autofill_entries(usable) if usable else []
+        index = pinned_autofill.build_index(entries, normalize)
+        pairs = [(ch, row) for ch, row in zip(channels, rows, strict=True) if row["outcome"] == "unmatched"]
+        needed = pinned_autofill.needed_entries([ch for ch, _ in pairs], index, normalize, replace_id)
+        lookup = self._autofill_listings_lookup(needed, logger) if needed else (lambda entry: None)
+        other = []
+        for ch, row in pairs:
+            decision = pinned_autofill.decide(ch, index, lookup, normalize, replace_id)
+            row.update(decision)
+            if decision["outcome"] == "auto_other_dummy":
+                other.append(f"'{ch['name']}' (source {ch.get('epg_source_id')})")
+        if other:
+            shown = ", ".join(other[:5]) + (f" and {len(other) - 5} more" if len(other) > 5 else "")
+            logger.warning(f"{PLUGIN_NAME}: Pinned EPG auto-fill left {len(other)} channel(s) on another "
+                           f"dummy guide, which it never replaces: {shown}")
+
+    def _pinned_plan(self, settings, logger):
+        """Shared by the preview and the apply. Returns (rules, rows, summary, associations, autofill_on).
+
+        Raises ValueError with the operator-facing reason when the settings cannot be used;
+        nothing is written in that case, by the map or by the auto-fill."""
         try:
             rules = pinned_epg.parse_map(settings.get("pinned_epg_map", ""), self._pinned_normalize)
         except pinned_epg.MapError as exc:
             raise ValueError(str(exc)) from exc
+        pool_ids, replace_id = self._autofill_settings(settings)
         if not str(settings.get("pinned_epg_groups") or "").strip():
             raise ValueError("Set Pinned Channel Groups before using the pinned EPG rules.")
+        autofill_on = bool(pool_ids)
+        if not rules and not autofill_on:
+            return rules, [], {}, [], False
         channels = self._pinned_channel_scope(settings, logger)
         resolutions = {}
         if rules:
@@ -3291,7 +3463,21 @@ class Plugin:
             for key, rule in rules.items():
                 resolutions[key] = pinned_epg.resolve_rule(rule, epg_rows)
         rows, summary, associations = pinned_epg.plan(channels, rules, resolutions, self._pinned_normalize)
-        return rules, rows, summary, associations
+        for name in pinned_autofill.AUTO_OUTCOMES:
+            summary[name] = 0
+        if autofill_on:
+            self._pinned_autofill(settings, logger, channels, rows, pool_ids, replace_id)
+            for name in pinned_autofill.AUTO_OUTCOMES:
+                summary[name] = sum(1 for row in rows if row["outcome"] == name)
+            summary["unmatched"] = sum(1 for row in rows if row["outcome"] == "unmatched")
+            associations = associations + [
+                {"channel_id": row["channel_id"], "epg_data_id": row["target_epg_id"]}
+                for row in rows if row["outcome"] == "auto_fill"]
+        return rules, rows, summary, associations, autofill_on
+
+    def _pinned_lock_path(self):
+        base = os.path.dirname(getattr(PluginConfig, "RESULTS_FILE", "") or "") or tempfile.gettempdir()
+        return os.path.join(base, "epg_janitor_pinned_apply.lock")
 
     @staticmethod
     def _pinned_problem_names(rows, limit=5):
@@ -3306,10 +3492,10 @@ class Plugin:
     def preview_pinned_epg_action(self, settings, logger):
         """Dry run of the pinned map. Writes a CSV to the exports folder and no channel data."""
         try:
-            rules, rows, summary, _ = self._pinned_plan(settings, logger)
+            rules, rows, summary, _, autofill_on = self._pinned_plan(settings, logger)
         except ValueError as exc:
             return {"status": "error", "message": str(exc), "error": str(exc)}
-        if not rules:
+        if not rules and not autofill_on:
             return {"status": "ok", "message": "No pinned EPG rules are set, so there is nothing to preview."}
 
         timestamp = progress_status.format_local_now(fmt="%Y%m%d_%H%M%S")
@@ -3321,7 +3507,12 @@ class Plugin:
                    ("Unmatched channels", summary["unmatched"]),
                    ("Missing guides", summary["missing_guide"]),
                    ("Ambiguous guides", summary["ambiguous_guide"]),
-                   ("Map entries with no channel", summary["rules_without_channel"])]
+                   ("Map entries with no channel", summary["rules_without_channel"]),
+                   ("Would auto-fill", summary["auto_fill"]),
+                   ("Auto-fill tie skipped", summary["auto_tie_skipped"]),
+                   ("Auto-fill no exact match", summary["auto_no_match"]),
+                   ("Auto-fill no listings", summary["auto_no_listings"]),
+                   ("Auto-fill left on another dummy guide", summary["auto_other_dummy"])]
         fieldnames = ["channel_id", "channel_name", "matched_key", "current_epg_id",
                       "current_epg_label", "target_epg_id", "target_label", "outcome", "detail"]
         with open(filepath, "w", newline="", encoding="utf-8") as csvfile:
@@ -3339,27 +3530,49 @@ class Plugin:
                    f"Would apply {summary['apply']}, already correct {summary['already_correct']}, "
                    f"unmatched {summary['unmatched']}, missing guides {summary['missing_guide']}, "
                    f"ambiguous guides {summary['ambiguous_guide']}.")
+        if autofill_on:
+            message += (f"\nAuto-fill: would fill {summary['auto_fill']}, tie skipped {summary['auto_tie_skipped']}, "
+                        f"no exact match {summary['auto_no_match']}, no listings {summary['auto_no_listings']}, "
+                        f"on another dummy guide {summary['auto_other_dummy']}.")
         return {"status": "success", "message": message, "file_path": filepath}
 
     def apply_pinned_epg_action(self, settings, logger):
-        """Set the pinned guides. Writes only resolved EPG ids, on the pinned channels in scope."""
+        """Set the pinned guides, then the auto-filled ones. Writes only resolved EPG ids,
+        on the pinned channels in scope. One apply at a time across worker processes."""
+        with _pinned_apply_lock(self._pinned_lock_path()) as held:
+            if not held:
+                logger.info(f"{PLUGIN_NAME}: Pinned EPG apply skipped: another apply is already running")
+                return {"status": "ok",
+                        "message": "Pinned EPG: another apply is already running, so this one did nothing."}
+            return self._apply_pinned_epg_locked(settings, logger)
+
+    def _apply_pinned_epg_locked(self, settings, logger):
         try:
-            rules, rows, summary, associations = self._pinned_plan(settings, logger)
+            rules, rows, summary, associations, autofill_on = self._pinned_plan(settings, logger)
         except ValueError as exc:
             return {"status": "error", "message": str(exc), "error": str(exc)}
-        if not rules:
+        if not rules and not autofill_on:
             return {"status": "ok", "message": "No pinned EPG rules are set, so nothing was changed."}
 
         written = 0
         if associations:
-            written = self._batch_set_epg(associations, logger).get("channels_updated", 0)
+            written = self._batch_set_epg(associations, logger, skip_current_parse=True).get("channels_updated", 0)
             self._trigger_frontend_refresh(settings, logger)
+        for row in rows:
+            if row["outcome"] == "auto_fill":
+                logger.info(f"{PLUGIN_NAME}: Pinned EPG auto-filled '{row['channel_name']}' "
+                            f"(channel {row['channel_id']}) with guide {row['target_epg_id']} "
+                            f"{row['target_label']}")
         logger.info(f"{PLUGIN_NAME}: Pinned EPG applied to {written} channel(s)")
 
         message = (f"Pinned EPG applied: applied {written}, already correct {summary['already_correct']}, "
                    f"unmatched {summary['unmatched']}, missing guides {summary['missing_guide']}, "
                    f"ambiguous guides {summary['ambiguous_guide']}, "
                    f"map entries without a channel {summary['rules_without_channel']}.")
+        if autofill_on:
+            message += (f" Of those, auto-filled {summary['auto_fill']}; tie skipped {summary['auto_tie_skipped']}, "
+                        f"no exact match {summary['auto_no_match']}, no listings {summary['auto_no_listings']}, "
+                        f"on another dummy guide {summary['auto_other_dummy']}.")
         left_alone = self._pinned_problem_names(rows)
         if left_alone:
             message += f"\n\nLeft unchanged for a missing or ambiguous guide: {left_alone}."

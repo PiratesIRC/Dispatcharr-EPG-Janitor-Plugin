@@ -41,6 +41,8 @@ and installation.
 | Pinned Channel Groups | textarea | *(empty)* | Channel groups the pinned EPG map applies to. Same syntax as Channel Groups, wildcards included. Empty means the pinned rules do nothing. See [Pinned EPG rules](#pinned-epg-rules). |
 | Pinned M3U Accounts | textarea | *(empty)* | Comma-separated M3U account names. A refresh of one of these accounts applies the pinned map again. Exact name, case-insensitive. |
 | Pinned EPG Map (JSON) | textarea | *(empty)* | JSON object of channel name to rule. A malformed map is reported as an error and changes nothing. See [Pinned EPG rules](#pinned-epg-rules). |
+| Auto-fill Guide Sources | textarea (pick list on 0.34) | *(empty)* | EPG source IDs the pinned auto-fill may take a guide from. Empty turns the auto-fill off. See [Automatic fill](#automatic-fill). |
+| Auto-fill May Replace Dummy Source ID | textarea | *(empty)* | The dummy source the auto channel sync puts on the pinned channels. The auto-fill writes only to a channel with no guide or a guide from this source. Empty means only channels with no guide. |
 | Delete CSV Exports Older Than (Days) | number | `0` | Housekeeping for the CSV files this plugin writes to `/data/exports/`. After each export, this plugin's own exports older than this many days are deleted. `0` keeps every file, so nothing is removed unless you ask for it. The file just written is never deleted and at least one file always survives. Only files named `epg_janitor_*.csv` are considered, because that directory is shared with other plugins. 🗑️ Clear Exports ignores this setting and deletes them all. |
 | Share anonymous usage counts | boolean | `true` | Sends this plugin's EPGs Matched total and a random id to the plugin author's counter, so the public badges can count installs. Its own section sits at the end of the form. See [Anonymous usage counts](../README.md#anonymous-usage-counts). |
 
@@ -177,6 +179,39 @@ matches a rule. It never clears a guide, and a channel already on the target gui
 skipped. A rule whose guide does not exist, or whose tvg_id is ambiguous, is reported,
 and its channel is left as it was. Run **Preview Pinned EPG** first: it writes the
 same decisions to a CSV and changes nothing.
+
+### Automatic fill
+
+A group rebuilt from a trending list changes its channel names on every refresh, so a
+map cannot list them all. When **Auto-fill Guide Sources** is set, Apply also gives a
+guide to each pinned channel that no map rule matched, but only when every check below
+passes. Any failed check leaves the channel on the guide it has.
+
+1. The channel has no guide, or its guide comes from the source named in **Auto-fill May
+   Replace Dummy Source ID**. A channel on any other dummy source is never changed, and
+   the log names it in one warning per run, because another plugin may manage that source.
+2. A guide entry in the auto-fill sources has the same name after the cleaning described
+   above. A leading country code is also removed when no colon follows it (`CA TSN1`
+   becomes `TSN1`), for the codes CA, UK, GB, US, AU, NZ and PT. Matching is exact; there
+   is no fuzzy score.
+3. When the channel name starts with a country code, only entries from a source whose
+   name carries the same code are kept (`epgshare-CA` for `CA:`, `guru-UK` for `UK:`).
+   A source whose name carries no code is not used for such a channel.
+4. An entry whose name carries Pacific, West, `(W)` or `(P)` is used only when the channel
+   name carries the same marker.
+5. The entry lists at least one programme in the next 24 hours in the source's cached
+   guide file. A cached file over 600 MB is not read, so its entries are not used.
+6. When several entries are left (an HD and an SD twin), they are used only when every
+   one lists the same programmes for the next 24 hours; the lowest entry id is picked.
+   Otherwise the channel is skipped. The plain name is never preferred, because a plain
+   entry can carry only a placeholder while its HD twin carries the real schedule.
+
+A map rule always wins over the auto-fill. A malformed map stops the whole Apply,
+auto-fill included. Each automatic assignment is logged on one line with the channel,
+the guide entry and its source. **Preview Pinned EPG** lists the auto-fill decisions in
+the same CSV, with outcomes `auto_fill`, `auto_tie_skipped`, `auto_no_match`,
+`auto_no_listings`, `auto_has_guide` and `auto_other_dummy`. Only one Apply runs at a
+time: a second one that starts while the first is running does nothing.
 
 ## How matching works
 

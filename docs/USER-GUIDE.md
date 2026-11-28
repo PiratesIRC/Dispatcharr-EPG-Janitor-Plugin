@@ -192,8 +192,9 @@ passes. Any failed check leaves the channel on the guide it has.
    the log names it in one warning per run, because another plugin may manage that source.
 2. A guide entry in the auto-fill sources has the same name after the cleaning described
    above. A leading country code is also removed when no colon follows it (`CA TSN1`
-   becomes `TSN1`), for the codes CA, UK, GB, US, AU, NZ and PT. Matching is exact; there
-   is no fuzzy score.
+   becomes `TSN1`), for the codes CA, UK, GB, US, AU, NZ and PT, and so are quality words
+   written before the name (`UK FHD  ITV1` becomes `ITV1`, `UKUHD:` reads as UK). Matching
+   is exact; there is no fuzzy score.
 3. When the channel name starts with a country code, only entries from a source whose
    name carries the same code are kept (`epgshare-CA` for `CA:`, `guru-UK` for `UK:`).
    A source whose name carries no code is not used for such a channel.

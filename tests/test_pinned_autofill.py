@@ -78,6 +78,9 @@ def _decide(auto, normalize, channel, entries, listings, replace_source: int | N
     ("PT: SPORT TV 5 FHD", "PT", "SPORT TV 5 FHD"),
     ("12 CA CP24 (P)", "CA", "CP24 (P)"),
     ("GB: BBC One", "UK", "BBC One"),
+    ("UK FHD  ITV1", "UK", "ITV1"),
+    ("UKUHD: Sky Sports F1 UHD", "UK", "Sky Sports F1 UHD"),
+    ("UK FHD  Sky Sports Premier League FHD", "UK", "Sky Sports Premier League FHD"),
 ])
 def test_an_allowlisted_country_code_is_read_with_or_without_a_colon(auto, name, code, rest):
     assert auto.channel_country(name) == (code, rest)
@@ -88,6 +91,12 @@ def test_a_first_word_that_is_not_a_country_code_is_left_alone(auto, name):
     code, rest = auto.channel_country(name)
     assert code is None
     assert rest == name.strip()
+
+
+def test_leading_quality_words_are_removed_only_when_a_name_follows(auto):
+    assert auto.channel_country("HEVC FHD Sky Sports F1") == (None, "Sky Sports F1")
+    assert auto.channel_country("HD") == (None, "HD")
+    assert auto.channel_country("HDNet Movies") == (None, "HDNet Movies")
 
 
 def test_the_prefix_without_a_colon_now_reaches_the_plain_channel_key(auto, normalize):

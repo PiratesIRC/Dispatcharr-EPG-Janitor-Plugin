@@ -36,8 +36,12 @@ AUTO_OUTCOMES = ("auto_fill", "auto_tie_skipped", "auto_no_match", "auto_no_list
 
 _RANK_RE = re.compile(r"^\s*\d+\s+")
 _CODES = "|".join(sorted(COUNTRY_CODES))
-# "CA: X", "CA | X", "(NZ) X" or "CA X": a code, then a separator, then more text.
-_PREFIX_RE = re.compile(rf"^(?:\((?P<p>{_CODES})\)\s*|(?P<c>{_CODES})\s*[:|]\s*|(?P<s>{_CODES})\s+)(?=\S)")
+# "CA: X", "CA | X", "(NZ) X", "CA X" or "UKUHD: X": a code (a quality word may be glued
+# to it), then a separator, then more text.
+_PREFIX_RE = re.compile(rf"^(?:\((?P<p>{_CODES})\)\s*|(?P<c>{_CODES})(?:FHD|UHD|HD)?\s*[:|]\s*|(?P<s>{_CODES})\s+)(?=\S)")
+# Quality words written before the channel name ("UK FHD  ITV1", "HEVC FHD Sky Sports F1").
+# Removed only when more text follows, so the name itself is never emptied.
+_LEAD_QUALITY_RE = re.compile(r"^(?:(?:HEVC|FHD|UHD|HD|SD|4K)\s+)+(?=\S)")
 # A code in a source name: not glued to a letter before it, not followed by a lower-case
 # letter ("guru-USLocals" is US, "CAPITAL" is not CA).
 _SOURCE_RE = re.compile(rf"(?<![A-Za-z])({_CODES})(?![a-z])")
@@ -48,11 +52,12 @@ _REGION_WORD = {"w": "west", "p": "pacific"}
 def channel_country(name: str) -> tuple[str | None, str]:
     """(country code or None, the name without its rank number and country code)."""
     text = _RANK_RE.sub("", str(name or ""), count=1).strip()
+    text = _LEAD_QUALITY_RE.sub("", text, count=1)
     found = _PREFIX_RE.match(text)
     if not found:
         return None, text
     code = found.group("p") or found.group("c") or found.group("s")
-    return COUNTRY_CODES[code], text[found.end():].strip()
+    return COUNTRY_CODES[code], _LEAD_QUALITY_RE.sub("", text[found.end():].strip(), count=1)
 
 
 def source_country(source_name: str) -> str | None:

@@ -7,6 +7,20 @@ Versions use a `1.26.{DDD}{HHMM}` string: day-of-year plus 24-hour local time.
 The [Releases page](https://github.com/PiratesIRC/Dispatcharr-EPG-Janitor-Plugin/releases)
 carries the downloadable archive for each.
 
+## 1.26.3322055 (2026-11-28)
+
+### Added
+
+- **Pinned EPG can fill a guide on its own for channels the map does not name.** Two new settings in the Pinned EPG rules section: Auto-fill Guide Sources (the EPG sources to take a guide from; empty keeps the auto-fill off) and Auto-fill May Replace Dummy Source ID (the dummy guide the auto channel sync sets). A channel gets a guide only when exactly one entry in those sources has the same name after tags are removed, comes from a source whose name carries the channel's country code, has no Pacific or West marker the channel lacks, and lists programmes in the next 24 hours. HD and SD twins are used only when they list the same programmes. Any other case leaves the channel as it was.
+- **A channel on another dummy guide is never changed.** It is named in one warning per run, so a guide managed by another plugin stays as it is.
+- **Country codes and quality words written before a channel name are read the same as the plain name** by the auto-fill: `CA TSN1`, `UK FHD  ITV1` and `UKUHD:` match like `TSN1`, `ITV1` and `UK:`.
+
+### Changed
+
+- **Apply Pinned EPG runs one at a time.** A second apply that starts while one is running does nothing and says so.
+- **Apply Pinned EPG no longer asks Dispatcharr to re-read programmes a guide entry already has.**
+- **Pinned rules read a channel the way the channel list shows it.** A channel override's name and group are used, and a channel whose override sets its guide is never changed.
+
 ## 1.26.3302104 (2026-11-26)
 
 ### Changed

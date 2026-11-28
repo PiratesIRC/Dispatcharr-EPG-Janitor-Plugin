@@ -207,7 +207,10 @@ passes. Any failed check leaves the channel on the guide it has.
    Otherwise the channel is skipped. The plain name is never preferred, because a plain
    entry can carry only a placeholder while its HD twin carries the real schedule.
 
-A map rule always wins over the auto-fill. A malformed map stops the whole Apply,
+Pinned rules and the auto-fill read a channel the way the channel list shows it: when a
+channel override sets a name or a group, that name is matched and that group decides
+whether the channel is in scope. A channel whose override sets its guide is never
+changed, because the override's guide is the one shown. A map rule always wins over the auto-fill. A malformed map stops the whole Apply,
 auto-fill included. Each automatic assignment is logged on one line with the channel,
 the guide entry and its source. **Preview Pinned EPG** lists the auto-fill decisions in
 the same CSV, with outcomes `auto_fill`, `auto_tie_skipped`, `auto_no_match`,

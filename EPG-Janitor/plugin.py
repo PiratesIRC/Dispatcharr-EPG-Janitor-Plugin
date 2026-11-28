@@ -3326,21 +3326,46 @@ class Plugin:
         return pinned_epg.is_trigger_account(account, settings.get("pinned_epg_accounts", ""))
 
     def _pinned_channel_scope(self, settings, logger):
-        """The channels in the pinned groups, as dicts. Groups are read by the same
-        parser as Channel Groups, so wildcards and the no-match error behave alike."""
-        scoped = {"selected_groups": str(settings.get("pinned_epg_groups") or ""),
-                  "ignore_groups": "", "channel_profile_name": ""}
-        query = Channel.objects.select_related("epg_data", "epg_data__epg_source")
-        query, _, _ = self._validate_and_filter_groups(scoped, logger, query)
+        """The channels in the pinned groups, as dicts, read the way the Dispatcharr UI
+        shows them: a ChannelOverride's group and name win over the stored ones (DR-012).
+        Group patterns use the same wildcard rules as Channel Groups.
+
+        override_epg_id is the guide a ChannelOverride sets, or None. A channel with one
+        is never written (see _pinned_plan): the override, not the stored guide, is shown."""
+        group_ids = self._pinned_group_ids(settings, logger)
+        query = (Channel.objects
+                 .select_related("epg_data", "epg_data__epg_source", "override")
+                 .filter(Q(override__channel_group_id__in=group_ids)
+                         | (Q(channel_group_id__in=group_ids)
+                            & (Q(override__isnull=True) | Q(override__channel_group__isnull=True)))))
         out = []
         for ch in query:
+            try:
+                override = ch.override
+            except Exception:  # reverse one-to-one with no row raises DoesNotExist
+                override = None
             epg = ch.epg_data
             source = epg.epg_source if epg else None
-            out.append({"id": ch.id, "name": ch.name, "epg_id": ch.epg_data_id,
+            name = (override.name if override is not None and override.name else ch.name)
+            out.append({"id": ch.id, "name": name, "epg_id": ch.epg_data_id,
                         "epg_label": epg.name if epg else "",
                         "epg_source_id": epg.epg_source_id if epg else None,
-                        "epg_source_type": source.source_type if source else None})
+                        "epg_source_type": source.source_type if source else None,
+                        "override_epg_id": override.epg_data_id if override is not None else None})
         return out
+
+    def _pinned_group_ids(self, settings, logger):
+        """Ids of the channel groups the pinned group patterns name. Raises ValueError
+        when none is found, as Channel Groups does."""
+        patterns = [g.strip() for g in re.split(r"[,\n]+", str(settings.get("pinned_epg_groups") or ""))
+                    if g.strip()]
+        name_to_id = {g["name"]: g["id"] for g in ChannelGroup.objects.all().values("id", "name")
+                      if g.get("name")}
+        matched, _ = wildcard_match.expand_patterns(patterns, list(name_to_id), ci_plain=False)
+        if not matched:
+            raise ValueError(f"None of the specified groups were found: {', '.join(patterns)}")
+        logger.info(f"{PLUGIN_NAME}: Pinned EPG groups: {', '.join(matched)}")
+        return [name_to_id[name] for name in matched]
 
     def _pinned_epg_lookup(self, rules):
         """The EPG entries the rules name, by id or by tvg_id, as dicts."""
@@ -3467,12 +3492,17 @@ class Plugin:
             summary[name] = 0
         if autofill_on:
             self._pinned_autofill(settings, logger, channels, rows, pool_ids, replace_id)
-            for name in pinned_autofill.AUTO_OUTCOMES:
-                summary[name] = sum(1 for row in rows if row["outcome"] == name)
-            summary["unmatched"] = sum(1 for row in rows if row["outcome"] == "unmatched")
-            associations = associations + [
-                {"channel_id": row["channel_id"], "epg_data_id": row["target_epg_id"]}
-                for row in rows if row["outcome"] == "auto_fill"]
+        # A ChannelOverride that sets a guide is what Dispatcharr shows; writing the stored
+        # guide under it would change nothing visible, so such a channel is never written.
+        for ch, row in zip(channels, rows, strict=True):
+            if ch.get("override_epg_id") is not None and row["outcome"] in ("apply", "auto_fill"):
+                row["outcome"] = "override_guide"
+                row["detail"] = (f"a channel override sets this channel's guide (EPG id "
+                                 f"{ch['override_epg_id']}), so it is left alone")
+        for name in (*pinned_epg.OUTCOMES, *pinned_autofill.AUTO_OUTCOMES, "override_guide"):
+            summary[name] = sum(1 for row in rows if row["outcome"] == name)
+        associations = [{"channel_id": row["channel_id"], "epg_data_id": row["target_epg_id"]}
+                        for row in rows if row["outcome"] in ("apply", "auto_fill")]
         return rules, rows, summary, associations, autofill_on
 
     def _pinned_lock_path(self):
@@ -3512,7 +3542,8 @@ class Plugin:
                    ("Auto-fill tie skipped", summary["auto_tie_skipped"]),
                    ("Auto-fill no exact match", summary["auto_no_match"]),
                    ("Auto-fill no listings", summary["auto_no_listings"]),
-                   ("Auto-fill left on another dummy guide", summary["auto_other_dummy"])]
+                   ("Auto-fill left on another dummy guide", summary["auto_other_dummy"]),
+                   ("Left alone: a channel override sets the guide", summary["override_guide"])]
         fieldnames = ["channel_id", "channel_name", "matched_key", "current_epg_id",
                       "current_epg_label", "target_epg_id", "target_label", "outcome", "detail"]
         with open(filepath, "w", newline="", encoding="utf-8") as csvfile:
@@ -3573,6 +3604,9 @@ class Plugin:
             message += (f" Of those, auto-filled {summary['auto_fill']}; tie skipped {summary['auto_tie_skipped']}, "
                         f"no exact match {summary['auto_no_match']}, no listings {summary['auto_no_listings']}, "
                         f"on another dummy guide {summary['auto_other_dummy']}.")
+        if summary["override_guide"]:
+            message += (f" Left alone because a channel override sets the guide: "
+                        f"{summary['override_guide']}.")
         left_alone = self._pinned_problem_names(rows)
         if left_alone:
             message += f"\n\nLeft unchanged for a missing or ambiguous guide: {left_alone}."

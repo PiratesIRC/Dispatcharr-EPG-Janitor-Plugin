@@ -316,18 +316,65 @@ def test_the_summary_counts_each_outcome(inst, fakes):
     assert "unmatched 1" in result["message"]
 
 
-def test_the_real_scope_builder_passes_the_pinned_groups_to_the_existing_parser(
-        inst, plugin_impl, monkeypatch):
-    seen = []
+def _group_model(names_to_ids):
+    model = MagicMock()
+    model.objects.all.return_value.values.return_value = [
+        {"id": i, "name": n} for n, i in names_to_ids.items()]
+    return model
 
-    def fake_filter(settings, logger, query):
-        seen.append(settings["selected_groups"])
-        return query, "", ""
 
-    monkeypatch.setattr(inst, "_validate_and_filter_groups", fake_filter)
-    monkeypatch.setattr(plugin_impl, "Channel", MagicMock())
-    inst._pinned_channel_scope(_settings(groups="!Hot*"), MagicMock())
-    assert seen == ["!Hot*"]
+def test_the_pinned_group_patterns_use_the_channel_groups_wildcards(inst, plugin_impl, monkeypatch):
+    monkeypatch.setattr(plugin_impl, "ChannelGroup", _group_model({"!Hot": 7, "!Hot2": 8, "News": 9}))
+    assert sorted(inst._pinned_group_ids(_settings(groups="!Hot*"), MagicMock())) == [7, 8]
+
+
+def test_pinned_groups_that_match_nothing_are_refused(inst, plugin_impl, monkeypatch):
+    monkeypatch.setattr(plugin_impl, "ChannelGroup", _group_model({"News": 9}))
+    with pytest.raises(ValueError, match="None of the specified groups"):
+        inst._pinned_group_ids(_settings(groups="!Hot"), MagicMock())
+
+
+class _Override:
+    def __init__(self, name=None, epg_data_id=None):
+        self.name = name
+        self.epg_data_id = epg_data_id
+
+
+class _Chan:
+    def __init__(self, cid, name, override=None):
+        self.id, self.name, self.epg_data_id, self.epg_data = cid, name, None, None
+        self._override = override
+
+    @property
+    def override(self):
+        if self._override is None:
+            raise LookupError("Channel has no override")  # what Django's DoesNotExist does
+        return self._override
+
+
+def test_the_scope_reads_the_override_name_and_guide_the_ui_shows(inst, plugin_impl, monkeypatch):
+    # DR-012: a ChannelOverride's name is what the operator sees, so it is what is matched.
+    model = MagicMock()
+    model.objects.select_related.return_value.filter.return_value = [
+        _Chan(1, "stored name", _Override(name="CA: TSN 3")),
+        _Chan(2, "CA: TSN 1"),
+        _Chan(3, "CA: CNN", _Override(epg_data_id=55)),
+    ]
+    monkeypatch.setattr(plugin_impl, "Channel", model)
+    monkeypatch.setattr(inst, "_pinned_group_ids", lambda s, lg: [7])
+    rows = {r["id"]: r for r in inst._pinned_channel_scope(_settings(), MagicMock())}
+    assert rows[1]["name"] == "CA: TSN 3"
+    assert rows[2]["name"] == "CA: TSN 1" and rows[2]["override_epg_id"] is None
+    assert rows[3]["override_epg_id"] == 55
+    assert model.objects.select_related.call_args.args[-1] == "override"
+
+
+def test_a_channel_whose_override_sets_the_guide_is_never_written(inst, fakes):
+    seam = fakes([dict(_channel(1, "100 US Columbia, SC WLTX CBS 19 (A)"), override_epg_id=55),
+                  _channel(2, "57 CA: CityTV Toronto (D)")])
+    result = inst.apply_pinned_epg_action(_settings(), MagicMock())
+    assert seam.writes == [{"channel_id": 2, "epg_data_id": 3}]
+    assert "channel override sets the guide: 1" in result["message"]
 
 
 def test_no_pinned_groups_is_refused_with_both_keys(inst, fakes):

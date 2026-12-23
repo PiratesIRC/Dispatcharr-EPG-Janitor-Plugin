@@ -44,7 +44,6 @@ from .aliases import CHANNEL_ALIASES
 
 # Import fuzzy matcher module
 from .fuzzy_matcher import FuzzyMatcher
-from .usage_client import UsageReporter, jsonl_sum, load_plugin_settings, with_usage_field
 
 try:
     from . import storage
@@ -141,40 +140,14 @@ class PluginConfig:
     # Private state, moved by storage.bind.
     RESULTS_FILE = "/data/epg_janitor_results.json"
     PROGRESS_FILE = "/data/epg_janitor_progress.json"
-    # One JSON object per finished apply, summed into the public badge. Integers and one
-    # fixed action name only: the total is published.
+    # One JSON object per finished apply. Integers and one fixed action name only, so the
+    # record names no channel, group, source or URL.
     MATCH_LEDGER_FILE = "/data/epg_janitor_match_counts.jsonl"
-    # The usage reporter's directory: install id, send record and lock (usage_client.py).
-    USAGE_DATA_DIR = "/data/plugin_stats"
 
 
 # Bind the state paths to the plugin data directory, once per import, before anything reads
-# them (the usage reporter below and the Plugin class). Legacy mode leaves them as written.
+# them (the Plugin class). Legacy mode leaves them as written.
 storage.bind(PluginConfig, __file__, LOGGER)
-
-# Reports the EPGs Matched total and a random install id to the plugin-stats Worker, so
-# the README badges count each install that keeps the setting ticked and runs (README,
-# "Anonymous usage counts"). report() never raises; only the network send runs on a
-# background thread. The total is the same ledger the public badge sums.
-USAGE = UsageReporter(
-    plugin="epg-janitor",
-    counter="epgs_matched",
-    label="EPGs Matched",
-    total_fn=lambda: jsonl_sum(Plugin.MATCH_LEDGER_FILE, key="assignments_written"),
-    settings_fn=lambda: load_plugin_settings(PLUGIN_DB_KEY),
-    data_dir=PluginConfig.USAGE_DATA_DIR,
-)
-if PluginConfig.STORAGE_MIGRATION is not None and PluginConfig.STORAGE_MIGRATION.install_id_blocked:
-    # The old install id could not be carried over. A fresh one minted here would be a second
-    # install, so this process reports nothing (the settings argument cannot prevent that).
-    USAGE.report = lambda *args, **kwargs: None
-
-
-def _report_scheduled_usage():
-    try:
-        USAGE.report(None, LOGGER)
-    except Exception:
-        pass
 
 
 # Configuration constants
@@ -297,8 +270,6 @@ def epg_janitor_watchdog_check():
     except Exception as exc:
         LOGGER.error("epg_janitor_watchdog_check failed: %s", exc)
         raise
-    finally:
-        _report_scheduled_usage()
 
 class Plugin:
     """Dispatcharr EPG Janitor Plugin"""
@@ -311,7 +282,7 @@ class Plugin:
     # recognised there. /data/exports is SHARED with at least five other
     # plugins, so both the prefix and the suffix gate every deletion.
     EXPORTS_DIR = PluginConfig.EXPORTS_DIR
-    # One JSON object per finished apply, summed into the public badge (PluginConfig).
+    # One JSON object per finished apply (PluginConfig).
     MATCH_LEDGER_FILE = PluginConfig.MATCH_LEDGER_FILE
     CSV_EXPORT_PREFIX = "epg_janitor_"
     CSV_EXPORT_SUFFIX = ".csv"
@@ -497,13 +468,7 @@ class Plugin:
             LOGGER.warning(f"{PLUGIN_NAME}: the channel database section heading is "
                            f"missing, so the database toggles are shown last")
             ordered.extend(database_fields)
-        ordered.append({
-            "id": "_section_usage",
-            "label": "📊 Anonymous Usage Counts",
-            "type": "info",
-            "description": "The setting below sends this plugin's EPGs Matched total and a random id to the plugin author's counter so the public badges can count installs. No names, channels, guide sources, URLs or settings are sent. Untick it to stop; the README section Anonymous usage counts has the details.",
-        })
-        return with_usage_field(ordered, USAGE)
+        return ordered
 
     def get_fields(self, context=None):
         """The settings form for Dispatcharr 0.34 and later, in collapsible sections.
@@ -2301,8 +2266,8 @@ class Plugin:
     def run(self, action, params, context):
         """Main plugin entry point"""
         # An m3u_refresh event for an account that is not pinned returns before any
-        # other work: no settings rewrite, no schedule sync, no database read and no
-        # usage report. Every refresh of every account reaches this method.
+        # other work: no settings rewrite, no schedule sync and no database read.
+        # Every refresh of every account reaches this method.
         if action == pinned_epg.APPLY_ACTION:
             account = pinned_epg.event_account(params)
             if account is not None and not self._pinned_account_applies(account, context):
@@ -2313,12 +2278,7 @@ class Plugin:
             storage.check_context(PluginConfig.STORAGE_LAYOUT, context, LOGGER)
         except Exception:
             pass  # a diagnostic warning must never fail the action
-        try:
-            return self._run_action(action, params, context)
-        finally:
-            if not getattr(self, "_sync_scan_active", False):
-                ctx = context if isinstance(context, dict) else {}
-                self._report_usage(ctx.get("settings"), ctx.get("logger", LOGGER))
+        return self._run_action(action, params, context)
 
     def _run_action(self, action, params, context):
         """Main plugin entry point"""
@@ -2490,8 +2450,8 @@ class Plugin:
 
     def _scan_worker_body(self, worker, holder):
         """Run one scan worker and do the bookkeeping every scan needs: the
-        error record, clearing the single-flight flag, the usage report and
-        this thread's DB connections. Shared by the thread and inline paths."""
+        error record, clearing the single-flight flag and closing this
+        thread's DB connections. Shared by the thread and inline paths."""
         try:
             holder["result"] = worker()
         except Exception as e:
@@ -2507,9 +2467,6 @@ class Plugin:
         finally:
             with self._scan_lock:
                 self._sync_scan_active = False
-            # The report reads settings through the ORM, so it must run
-            # before the connections below are closed.
-            self._report_usage(None, LOGGER)
             # A manually-spawned thread never gets Django's
             # request_finished signal, so close this thread's DB
             # connections explicitly or they leak per scan.
@@ -3007,8 +2964,7 @@ class Plugin:
 
         NEVER RAISES. It runs from a finally, after the database has already
         been changed, so losing a counter must not turn a completed apply into a
-        failure. Nothing identifying may be written here, because the total is
-        published as a badge.
+        failure. Nothing identifying may be written here: the record holds counts only.
         """
         try:
             written = int(count)
@@ -3034,15 +2990,6 @@ class Plugin:
         except OSError as exc:
             LOGGER.warning(f"{PLUGIN_NAME}: could not record {written} assignment(s) "
                            f"for the match tally: {exc}")
-        else:
-            self._report_usage(None, LOGGER, force=True)
-
-    def _report_usage(self, settings, logger, force=False):
-        """Send the usage counter if due. Never raises."""
-        try:
-            USAGE.report(settings, logger, force=force)
-        except Exception:
-            pass
 
     @classmethod
     def _is_our_export(cls, name):

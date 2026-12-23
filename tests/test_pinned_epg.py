@@ -226,7 +226,6 @@ def fakes(bare_plugin, monkeypatch):
 @pytest.fixture
 def inst(bare_plugin, plugin_impl):
     bare_plugin.fuzzy_matcher = plugin_impl.FuzzyMatcher(plugin_dir=None)
-    bare_plugin._report_usage = MagicMock()  # run() reports usage in a finally; never send
     return bare_plugin
 
 
@@ -429,11 +428,9 @@ def test_an_event_for_a_non_pinned_account_does_no_work(inst, plugin_impl, monke
     channel_model = MagicMock()
     epg_model = MagicMock()
     schedule = MagicMock()
-    usage = MagicMock()
     monkeypatch.setattr(plugin_impl, "Channel", channel_model)
     monkeypatch.setattr(plugin_impl, "EPGData", epg_model)
     monkeypatch.setattr(plugin_impl, "watchdog_sync_schedule", schedule)
-    monkeypatch.setattr(inst, "_report_usage", usage)
     with caplog.at_level(logging.DEBUG):
         result = inst.run("apply_pinned_epg", _event("some-other-account"),
                           {"settings": _settings(accounts="ipt-hot"), "logger": MagicMock()})
@@ -442,7 +439,6 @@ def test_an_event_for_a_non_pinned_account_does_no_work(inst, plugin_impl, monke
     assert channel_model.mock_calls == []
     assert epg_model.mock_calls == []
     assert schedule.call_count == 0
-    usage.assert_not_called()
     assert "pw" not in caplog.text
 
 

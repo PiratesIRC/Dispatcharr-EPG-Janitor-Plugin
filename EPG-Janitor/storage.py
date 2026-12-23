@@ -24,7 +24,6 @@ _BIND_TABLE = (
     ("RESULTS_FILE", "file", "epg_janitor_results.json"),
     ("PROGRESS_FILE", "beside", None),
     ("MATCH_LEDGER_FILE", "tally", "epg_janitor_match_counts.jsonl"),
-    ("USAGE_DATA_DIR", "usage_dir", "usage"),
 )
 
 _BESIDE = {
@@ -37,7 +36,6 @@ SPEC = _ps.Spec(
     table=_BIND_TABLE,
     beside=_BESIDE,
     reports_subdir=None,
-    usage_subdir="epg-janitor",
     tally_offsets="epg_janitor_match_counts.offsets.json",
     tally_lock="epg_janitor_match_counts.lock",
     reports_constant="REPORTS_DIR_UNUSED",

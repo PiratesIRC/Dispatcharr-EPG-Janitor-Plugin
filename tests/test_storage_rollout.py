@@ -37,7 +37,6 @@ def live_layout(plugin_impl, storage, monkeypatch, tmp_path):
 def bare(plugin_impl, monkeypatch, progress_path):
     plugin = plugin_impl.Plugin.__new__(plugin_impl.Plugin)
     plugin._progress_path = progress_path
-    plugin._report_usage = lambda *a, **k: None
     return plugin
 
 

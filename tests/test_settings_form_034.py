@@ -50,7 +50,7 @@ def test_every_flat_id_is_in_the_034_form_or_mapped(ef, flat):
 def test_every_field_after_the_first_heading_has_a_declared_section(ef, flat):
     form = _form(ef, flat)
     sections = {f["id"] for f in form if f["type"] == "section"}
-    assert "_section_scope" in sections and "_section_usage" in sections
+    assert "_section_scope" in sections
     first = next(i for i, f in enumerate(form) if f["type"] == "section")
     loose = [f["id"] for f in form[first:] if f["type"] != "section" and f.get("section") not in sections]
     assert loose == []

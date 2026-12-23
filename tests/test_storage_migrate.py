@@ -1,7 +1,7 @@
 """The carry-over copies old state into the data directory once and never destroys anything.
 
 Proven here: a new file wins over an old one, an old file is never deleted, renamed or edited,
-the match tally and the usage install id arrive byte-identical, and migrated.json records the
+the match tally arrives byte-identical, and migrated.json records the
 pass. Every path is under tmp_path.
 """
 import os
@@ -74,23 +74,16 @@ def test_an_old_file_is_copied_and_never_deleted_or_edited(storage, monkeypatch,
     assert result.failed == []
 
 
-def test_the_match_tally_and_install_id_arrive_byte_identical(storage, monkeypatch, tmp_path):
+def test_the_match_tally_arrives_byte_identical(storage, monkeypatch, tmp_path):
     cfg, layout, legacy = build(storage, tmp_path, monkeypatch)
     reset_flags(storage)
     tally = b'{"assignments_written": 3, "ts": 1, "action": "auto_match"}\n'
     write(legacy["MATCH_LEDGER_FILE"], tally)
-    install = b"0123456789abcdef0123456789abcdef"
-    old_usage = os.path.join(legacy["USAGE_DATA_DIR"], "epg-janitor")
-    write(os.path.join(old_usage, "install_id"), install)
 
-    result = storage.migrate(layout, items(storage, cfg, layout), Log(), version="t")
+    storage.migrate(layout, items(storage, cfg, layout), Log(), version="t")
 
     new_tally = os.path.join(layout.data_dir, "epg_janitor_match_counts.jsonl")
     assert open(new_tally, "rb").read() == tally
-    new_install = os.path.join(layout.data_dir, "usage", "epg-janitor", "install_id")
-    assert open(new_install, "rb").read() == install
-    assert open(os.path.join(old_usage, "install_id"), "rb").read() == install
-    assert not result.install_id_blocked
     # The tally's offset is recorded, so the tail sync starts after the copied bytes.
     offsets = storage._ps._load_offsets(os.path.join(layout.data_dir, "epg_janitor_match_counts.offsets.json"))
     assert offsets == {legacy["MATCH_LEDGER_FILE"]: len(tally)}

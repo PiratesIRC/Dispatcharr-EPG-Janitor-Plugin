@@ -2,22 +2,19 @@
 
 plugin.py holds its /data literals only in the PluginConfig class body: the legacy paths that
 storage.bind moves, and the two user-facing paths that stay (the shared exports folder and the
-automatch preview CSV). The vendored usage client keeps its own default, which the plugin
-overrides by passing data_dir. A literal anywhere else is a path the data-dir move does not cover.
+automatch preview CSV). A literal anywhere else is a path the data-dir move does not cover.
 """
 import ast
 import pathlib
 
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parent.parent / "EPG-Janitor"
 
-# The vendored client is not edited; the plugin passes data_dir and never uses this default.
-VENDORED_ALLOWED = {"usage_client.py": {"/data/plugin_stats"}}
 # storage.py names the legacy paths in its docstrings; plugin_storage.py guards real data.
 SKIPPED = {"storage.py", "plugin_storage.py"}
 
 CONFIG_LITERALS = {
     "/data/exports", "/data/epg_automatch_preview.csv", "/data/epg_janitor_results.json",
-    "/data/epg_janitor_progress.json", "/data/epg_janitor_match_counts.jsonl", "/data/plugin_stats",
+    "/data/epg_janitor_progress.json", "/data/epg_janitor_match_counts.jsonl",
 }
 
 
@@ -52,5 +49,4 @@ def test_no_other_module_holds_a_data_literal_outside_the_allowed_set():
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         found = {v for v, _n in _data_literals(tree)}
-        strays = found - VENDORED_ALLOWED.get(path.name, set())
-        assert not strays, f"{path.name} holds unaccounted /data literals: {sorted(strays)}"
+        assert not found, f"{path.name} holds unaccounted /data literals: {sorted(found)}"

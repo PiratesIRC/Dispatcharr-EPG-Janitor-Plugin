@@ -291,7 +291,6 @@ def _settings(pinned_map=None, sources="51, 35", dummy="50"):
 @pytest.fixture
 def inst(bare_plugin, plugin_impl, monkeypatch, tmp_path):
     bare_plugin.fuzzy_matcher = plugin_impl.FuzzyMatcher(plugin_dir=None)
-    bare_plugin._report_usage = MagicMock()
     monkeypatch.setattr(plugin_impl.PluginConfig, "RESULTS_FILE", str(tmp_path / "results.json"),
                         raising=False)
     return bare_plugin

@@ -154,7 +154,6 @@ COLLAPSED_SECTIONS = frozenset((
     "_section_aliases",
     "_section_watchdog",
     "_section_housekeeping",
-    "_section_usage",
 ))
 
 # Starting height, in lines, of text fields.

@@ -1,4 +1,4 @@
-"""The tally behind the "EPGs Matched" badge.
+"""The local tally of guide assignments written.
 
 WHAT ONE UNIT IS. One guide assignment written to one channel, confirmed by
 Dispatcharr rather than counted from what the matcher proposed. Apply Auto-Match
@@ -6,8 +6,7 @@ and Apply Heal both contribute. A preview contributes nothing, because it writes
 nothing. A channel re-assigned next month counts again: this is a total of work
 performed, not a count of distinct channels.
 
-NOTHING IDENTIFYING MAY GO IN THIS FILE. The total is published,
-so the record holds integers and one fixed action name. No channel name, no
+NOTHING IDENTIFYING MAY GO IN THIS FILE. The record holds integers and one fixed action name. No channel name, no
 group, no EPG source, no URL, no hostname. A test below pins that.
 
 IT MUST NEVER BREAK A RUN. The tally is written from a finally, and a failure to
@@ -65,7 +64,7 @@ def test_a_run_that_wrote_nothing_records_nothing(plugin_module, tmp_path, monke
 
 def test_the_record_holds_nothing_that_identifies_a_channel(
         plugin_module, tmp_path, monkeypatch):
-    """The total is published. Anything else in this file is a leak waiting to
+    """The record holds counts only. Anything else in this file is a leak waiting to
     be summed by a script that does not know it is there."""
     inst = _plugin(plugin_module, tmp_path, monkeypatch)
     inst._record_assignments_written("heal", 5)
@@ -136,7 +135,7 @@ def test_the_recorded_number_is_the_one_dispatcharr_confirmed():
     """Not the number of assignments the run attempted.
 
     Swapping the confirmed count for len(associations) passed every other test
-    here, because both are integers written from the right place. The badge is
+    here, because both are integers written from the right place. The tally is
     defined as work Dispatcharr accepted, so the value has to come from the
     batch response.
     """

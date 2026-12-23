@@ -5,7 +5,7 @@ import pathlib
 from types import SimpleNamespace
 
 PLUGIN_SOURCE = pathlib.Path(__file__).resolve().parent.parent / "EPG-Janitor" / "plugin.py"
-STATE_NAMES = ("RESULTS_FILE", "PROGRESS_FILE", "MATCH_LEDGER_FILE", "USAGE_DATA_DIR")
+STATE_NAMES = ("RESULTS_FILE", "PROGRESS_FILE", "MATCH_LEDGER_FILE")
 
 
 class Log:

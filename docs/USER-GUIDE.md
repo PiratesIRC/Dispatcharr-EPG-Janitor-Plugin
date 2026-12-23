@@ -44,7 +44,6 @@ and installation.
 | Auto-fill Guide Sources | textarea (pick list on 0.34) | *(empty)* | EPG source IDs the pinned auto-fill may take a guide from. Empty turns the auto-fill off. See [Automatic fill](#automatic-fill). |
 | Auto-fill May Replace Dummy Source ID | textarea | *(empty)* | The dummy source the auto channel sync puts on the pinned channels. The auto-fill writes only to a channel with no guide or a guide from this source. Empty means only channels with no guide. |
 | Delete CSV Exports Older Than (Days) | number | `0` | Housekeeping for the CSV files this plugin writes to `/data/exports/`. After each export, this plugin's own exports older than this many days are deleted. `0` keeps every file, so nothing is removed unless you ask for it. The file just written is never deleted and at least one file always survives. Only files named `epg_janitor_*.csv` are considered, because that directory is shared with other plugins. 🗑️ Clear Exports ignores this setting and deletes them all. |
-| Share anonymous usage counts | boolean | `true` | Sends this plugin's EPGs Matched total and a random id to the plugin author's counter, so the public badges can count installs. Its own section sits at the end of the form. See [Anonymous usage counts](../README.md#anonymous-usage-counts). |
 
 Plus dynamic per-country channel-database toggles (Enable US, UK, CA, DE, and the rest)
 generated at runtime based on which `*_channels.json` files ship with the
@@ -344,7 +343,7 @@ What it does and does not do:
 - It audits every active, non-dummy EPG source that has at least one channel mapped to it. A source with no mapped channels is ignored, because its guide data is not fetched in the first place.
 - A source counts as stale when its status is an error, or when its remaining guide data falls inside the horizon threshold.
 - Recovery is judged by **relative improvement**, an error clearing or the guide horizon advancing, rather than by the source reaching the threshold. A source that was two hours from empty and is now ten hours from empty has recovered, even though ten hours is still inside a twelve-hour threshold.
-- It writes system events only and sends no email or webhook. Apart from asking Dispatcharr to refresh a stale guide source, which fetches that source's URL, its only network request of its own is the anonymous usage count to plugin-stats.dpas.workers.dev, which the Share anonymous usage counts setting switches off. See [Anonymous usage counts](../README.md#anonymous-usage-counts).
+- It writes system events only and sends no email or webhook. Apart from asking Dispatcharr to refresh a stale guide source, which fetches that source's URL, the plugin makes no network request of its own, and it sends no usage counts. See [No usage reporting](../README.md#no-usage-reporting).
 
 **🐕 Run Watchdog** performs the same check immediately. It is worth
 knowing that this button and the schedule take different routes through
@@ -446,8 +445,7 @@ these channels as broken but correctly leaves them alone, recording
 - **CSV exports:** `/data/exports/epg_janitor_*.csv`
 - **Plugin directory:** `/data/plugins/epg-janitor/` (container path)
 - **Private state (Dispatcharr 0.34):** `/data/plugins/_data/epg-janitor/` (the last scan's results, the match tally and `migrated.json`), with the scan progress file beside it as `/data/plugins/_data/epg-janitor.progress.json`. The folder is named by the plugin id, so a Hub install can use a different name. On Dispatcharr 0.33 these stay in `/data/epg_janitor_*`. See [Where EPG Janitor keeps its files](../README.md#where-epg-janitor-keeps-its-files)
-- **Files from earlier versions:** `/data/epg_janitor_*` and `/data/plugin_stats/epg-janitor/` are copied, never moved, into the data directory on first start, and the copies are listed in `migrated.json`. Delete the old files by hand only when both of these are true: the `failed` list in `migrated.json` is empty, and no old file has changed since the time `migrated.json` records. A Dispatcharr process that still runs the earlier version keeps writing the old files until it reloads the plugin. See [Where EPG Janitor keeps its files](../README.md#where-epg-janitor-keeps-its-files)
-- **Usage counter data:** `usage/epg-janitor/` inside the data directory (`/data/plugin_stats/epg-janitor/` on 0.33; the install id and the timing of its reports; see [Anonymous usage counts](../README.md#anonymous-usage-counts))
+- **Files from earlier versions:** `/data/epg_janitor_*` are copied, never moved, into the data directory on first start, and the copies are listed in `migrated.json`. Delete the old files by hand only when both of these are true: the `failed` list in `migrated.json` is empty, and no old file has changed since the time `migrated.json` records. A Dispatcharr process that still runs the earlier version keeps writing the old files until it reloads the plugin. See [Where EPG Janitor keeps its files](../README.md#where-epg-janitor-keeps-its-files)
 - **Logs:** `docker logs dispatcharr | grep -i "epg_janitor"`
 
 ## Version scheme

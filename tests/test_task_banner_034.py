@@ -35,21 +35,6 @@ def module(plugin_module):
     return sys.modules[plugin_module.Plugin.__module__]
 
 
-class FakeUsage:
-    def __init__(self):
-        self.calls = []
-
-    def report(self, settings, logger, force=False):
-        self.calls.append((settings, force))
-
-
-@pytest.fixture
-def usage(module, monkeypatch):
-    fake = FakeUsage()
-    monkeypatch.setattr(module, "USAGE", fake, raising=False)
-    return fake
-
-
 @pytest.fixture
 def plugin(module, monkeypatch, tmp_path):
     p = build_bare_plugin(module)
@@ -115,7 +100,7 @@ def test_no_celery_at_all_is_not_a_task(module, monkeypatch):
 # -- inline run inside a task ----------------------------------------------
 
 def test_inside_a_task_the_scan_runs_in_the_calling_thread_and_returns_its_result(
-        plugin, module, usage, monkeypatch):
+        plugin, module, monkeypatch):
     _in_a_task(monkeypatch, module)
     seen = {}
 
@@ -131,7 +116,7 @@ def test_inside_a_task_the_scan_runs_in_the_calling_thread_and_returns_its_resul
     assert plugin._task_reporter is None
 
 
-def test_inside_a_task_progress_reaches_report_progress(plugin, module, usage, monkeypatch):
+def test_inside_a_task_progress_reaches_report_progress(plugin, module, monkeypatch):
     _in_a_task(monkeypatch, module)
     calls = []
 
@@ -145,7 +130,7 @@ def test_inside_a_task_progress_reaches_report_progress(plugin, module, usage, m
     assert calls == [(25, "Apply Auto-Match 1/4"), (100, "Apply Auto-Match finished")]
 
 
-def test_a_running_record_without_a_total_sends_no_percent(plugin, module, usage, monkeypatch):
+def test_a_running_record_without_a_total_sends_no_percent(plugin, module, monkeypatch):
     _in_a_task(monkeypatch, module)
     calls = []
 
@@ -158,7 +143,7 @@ def test_a_running_record_without_a_total_sends_no_percent(plugin, module, usage
 
 
 def test_inside_a_task_a_failing_scan_returns_an_error_and_clears_state(
-        plugin, module, usage, monkeypatch):
+        plugin, module, monkeypatch):
     _in_a_task(monkeypatch, module)
 
     def worker():
@@ -171,14 +156,7 @@ def test_inside_a_task_a_failing_scan_returns_an_error_and_clears_state(
     assert plugin._scan_busy() is False
 
 
-def test_inside_a_task_the_usage_report_runs_once_per_scan(plugin, module, usage, monkeypatch):
-    _in_a_task(monkeypatch, module)
-    plugin._run_scan_adaptive(lambda: {"status": "ok", "message": "x"}, {})
-    assert usage.calls == [(None, False)]
-
-
-def test_outside_a_task_the_thread_path_runs_and_no_reporter_is_called(
-        plugin, module, usage):
+def test_outside_a_task_the_thread_path_runs(plugin, module):
     calls = []
     names = []
 
@@ -193,7 +171,7 @@ def test_outside_a_task_the_thread_path_runs_and_no_reporter_is_called(
     assert calls == []
 
 
-def test_the_actions_pass_their_context_to_the_scan(plugin, module, usage, monkeypatch):
+def test_the_actions_pass_their_context_to_the_scan(plugin, module, monkeypatch):
     _in_a_task(monkeypatch, module)
     calls = []
 

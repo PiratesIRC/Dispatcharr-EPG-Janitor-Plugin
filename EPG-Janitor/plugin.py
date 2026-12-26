@@ -275,7 +275,7 @@ class Plugin:
     """Dispatcharr EPG Janitor Plugin"""
 
     name = "EPG Janitor"
-    version = "1.26.3322055"
+    version = "1.26.3602026"
     description = "Scan for channels with EPG assignments but no program data. Auto-match EPG to channels using OTA and regular channel data."
 
     # Where CSV exports are written, and how this plugin's own exports are
@@ -359,6 +359,7 @@ class Plugin:
          "placeholder": "{\"NBC Columbia\": 17, \"CityTV Toronto\": {\"tvg_id\": \"CityTV.ca\", \"source\": \"guru-CA\"}}",
          "help_text": "JSON object of channel name to rule. A rule is an EPG entry id (a number), {\"epg_data_id\": N}, or {\"tvg_id\": \"...\", \"source\": \"optional source name or id\"}. A tvg_id held by more than one source needs the source. A malformed map is an error and changes nothing."},
         {"id": "pinned_autofill_sources", "label": "Auto-fill Guide Sources", "type": "text", "default": "", "placeholder": "e.g. 51, 35", "help_text": "Comma-separated EPG source IDs. When set, a pinned channel with no map rule gets a guide automatically, but only when exactly one entry in these sources has the same name after tags are removed, comes from a source whose name carries the channel's country code, and lists programmes in the next 24 hours. HD and SD twins are accepted only when they list the same programmes. Empty turns the auto-fill off. A source whose cached guide file is over 600 MB is not read."},
+        {"id": "pinned_autofill_id_sources", "label": "Auto-fill Guide ID Sources", "type": "text", "default": "", "placeholder": "e.g. 48", "help_text": "Comma-separated EPG source IDs, usually the guide your M3U provider supplies. Used only for a pinned channel that Auto-fill Guide Sources gave no guide. The channel gets the entry in these sources with the same guide ID (tvg_id) as the channel, but only when the names also match after tags are removed, the ID ends with the channel's country when the channel name starts with a country code, Pacific and West markers agree, and the entry lists programmes in the next 24 hours. Empty turns this off. A source whose cached guide file is over 600 MB is not read."},
         {"id": "pinned_autofill_dummy_source", "label": "Auto-fill May Replace Dummy Source ID", "type": "text", "default": "", "placeholder": "e.g. 50", "help_text": "The ID of the dummy EPG source the auto channel sync puts on the pinned channels. The auto-fill writes only to a channel with no guide or a guide from this source. A channel on any other dummy source is left alone and named in a warning in the log. Empty means only channels with no guide are filled."},
         {"id": "_section_watchdog", "label": "EPG Freshness Watchdog", "type": "info",
          "description": "An optional background job. Every few hours it checks each active EPG source and, if one is errored or its guide is about to run dry, triggers Dispatcharr's own refresh and records what it did as a System Event. It never edits channels. It is off by default, and turning it on is not enough on its own: click ✅ Validate once afterwards, which is what arms the schedule."},
@@ -3296,6 +3297,8 @@ class Plugin:
             name = (override.name if override is not None and override.name else ch.name)
             out.append({"id": ch.id, "name": name, "epg_id": ch.epg_data_id,
                         "epg_label": epg.name if epg else "",
+                        "tvg_id": (override.tvg_id if override is not None and override.tvg_id
+                                   else ch.tvg_id) or "",
                         "epg_source_id": epg.epg_source_id if epg else None,
                         "epg_source_type": source.source_type if source else None,
                         "override_epg_id": override.epg_data_id if override is not None else None})
@@ -3327,18 +3330,22 @@ class Plugin:
 
     @staticmethod
     def _autofill_settings(settings):
-        """(pool source ids, replaceable dummy source id or None). Raises ValueError
-        when either setting holds something other than whole numbers."""
-        ids = []
-        for part in epgj_fields.split_list(settings.get("pinned_autofill_sources", "")):
-            if not part.isdigit():
-                raise ValueError(f"Auto-fill Guide Sources must be EPG source ID numbers; '{part}' is not one.")
-            if int(part) not in ids:
-                ids.append(int(part))
+        """(name source ids, guide ID source ids, replaceable dummy source id or None).
+        Raises ValueError when a setting holds something other than whole numbers."""
+        def source_ids(key, label):
+            ids = []
+            for part in epgj_fields.split_list(settings.get(key, "")):
+                if not part.isdigit():
+                    raise ValueError(f"{label} must be EPG source ID numbers; '{part}' is not one.")
+                if int(part) not in ids:
+                    ids.append(int(part))
+            return ids
+        pool_ids = source_ids("pinned_autofill_sources", "Auto-fill Guide Sources")
+        id_pool_ids = source_ids("pinned_autofill_id_sources", "Auto-fill Guide ID Sources")
         raw = str(settings.get("pinned_autofill_dummy_source") or "").strip()
         if raw and not raw.isdigit():
             raise ValueError(f"Auto-fill May Replace Dummy Source ID must be one EPG source ID number; '{raw}' is not.")
-        return ids, (int(raw) if raw else None)
+        return pool_ids, id_pool_ids, (int(raw) if raw else None)
 
     def _autofill_sources(self, ids, logger):
         """{id: (name, usable)} for the pool ids that exist. Usable means active and not dummy."""
@@ -3350,6 +3357,13 @@ class Plugin:
         return [{"id": row["id"], "name": row["name"], "tvg_id": row["tvg_id"],
                  "source_id": row["epg_source_id"], "source_name": row["epg_source__name"]}
                 for row in EPGData.objects.filter(epg_source_id__in=source_ids).values(
+                    "id", "name", "tvg_id", "epg_source_id", "epg_source__name")]
+
+    def _autofill_id_entries(self, source_ids, tvg_ids):
+        """The guide entries in the given sources that carry one of the given tvg_ids."""
+        return [{"id": row["id"], "name": row["name"], "tvg_id": row["tvg_id"],
+                 "source_id": row["epg_source_id"], "source_name": row["epg_source__name"]}
+                for row in EPGData.objects.filter(epg_source_id__in=source_ids, tvg_id__in=tvg_ids).values(
                     "id", "name", "tvg_id", "epg_source_id", "epg_source__name")]
 
     @staticmethod
@@ -3384,11 +3398,12 @@ class Plugin:
             return found.get(entry["tvg_id"])
         return lookup
 
-    def _pinned_autofill(self, settings, logger, channels, rows, pool_ids, replace_id):
+    def _pinned_autofill(self, settings, logger, channels, rows, pool_ids, id_pool_ids, replace_id):
         """Fill the auto-fill fields of every row the map left unmatched. Changes rows in place."""
-        sources = self._autofill_sources(pool_ids, logger)
-        missing = [i for i in pool_ids if i not in sources]
-        unusable = [i for i in pool_ids if i in sources and not sources[i][1]]
+        wanted = list(dict.fromkeys([*pool_ids, *id_pool_ids]))
+        sources = self._autofill_sources(wanted, logger)
+        missing = [i for i in wanted if i not in sources]
+        unusable = [i for i in wanted if i in sources and not sources[i][1]]
         if missing:
             logger.warning(f"{PLUGIN_NAME}: Pinned EPG auto-fill skips source ID(s) that do not exist: "
                            f"{', '.join(map(str, missing))}")
@@ -3408,10 +3423,29 @@ class Plugin:
             row.update(decision)
             if decision["outcome"] == "auto_other_dummy":
                 other.append(f"'{ch['name']}' (source {ch.get('epg_source_id')})")
+        self._pinned_autofill_by_id(
+            logger, [(ch, row) for ch, row in pairs if row["outcome"] in pinned_autofill.ID_PASS_OUTCOMES],
+            [i for i in id_pool_ids if i in sources and sources[i][1]], normalize, replace_id)
         if other:
             shown = ", ".join(other[:5]) + (f" and {len(other) - 5} more" if len(other) > 5 else "")
             logger.warning(f"{PLUGIN_NAME}: Pinned EPG auto-fill left {len(other)} channel(s) on another "
                            f"dummy guide, which it never replaces: {shown}")
+
+    def _pinned_autofill_by_id(self, logger, pairs, source_ids, normalize, replace_id):
+        """The second pass: the channel's own guide ID, confirmed by its name. A row changes
+        only when this pass finds a guide, so the name pass's reason stays otherwise."""
+        tvg_ids = {ch["tvg_id"] for ch, _ in pairs if ch.get("tvg_id")}
+        if not source_ids or not tvg_ids:
+            return
+        index = pinned_autofill.build_id_index(self._autofill_id_entries(source_ids, tvg_ids))
+        needed = pinned_autofill.needed_id_entries([ch for ch, _ in pairs], index, normalize, replace_id)
+        if not needed:
+            return
+        lookup = self._autofill_listings_lookup(needed, logger)
+        for ch, row in pairs:
+            decision = pinned_autofill.decide_by_id(ch, index, lookup, normalize, replace_id)
+            if decision["outcome"] == "auto_fill":
+                row.update(decision)
 
     def _pinned_plan(self, settings, logger):
         """Shared by the preview and the apply. Returns (rules, rows, summary, associations, autofill_on).
@@ -3422,10 +3456,10 @@ class Plugin:
             rules = pinned_epg.parse_map(settings.get("pinned_epg_map", ""), self._pinned_normalize)
         except pinned_epg.MapError as exc:
             raise ValueError(str(exc)) from exc
-        pool_ids, replace_id = self._autofill_settings(settings)
+        pool_ids, id_pool_ids, replace_id = self._autofill_settings(settings)
         if not str(settings.get("pinned_epg_groups") or "").strip():
             raise ValueError("Set Pinned Channel Groups before using the pinned EPG rules.")
-        autofill_on = bool(pool_ids)
+        autofill_on = bool(pool_ids or id_pool_ids)
         if not rules and not autofill_on:
             return rules, [], {}, [], False
         channels = self._pinned_channel_scope(settings, logger)
@@ -3438,7 +3472,7 @@ class Plugin:
         for name in pinned_autofill.AUTO_OUTCOMES:
             summary[name] = 0
         if autofill_on:
-            self._pinned_autofill(settings, logger, channels, rows, pool_ids, replace_id)
+            self._pinned_autofill(settings, logger, channels, rows, pool_ids, id_pool_ids, replace_id)
         # A ChannelOverride that sets a guide is what Dispatcharr shows; writing the stored
         # guide under it would change nothing visible, so such a channel is never written.
         for ch, row in zip(channels, rows, strict=True):
@@ -3538,9 +3572,10 @@ class Plugin:
             self._trigger_frontend_refresh(settings, logger)
         for row in rows:
             if row["outcome"] == "auto_fill":
+                how = " by guide ID" if row["detail"].startswith(pinned_autofill.ID_DETAIL) else ""
                 logger.info(f"{PLUGIN_NAME}: Pinned EPG auto-filled '{row['channel_name']}' "
                             f"(channel {row['channel_id']}) with guide {row['target_epg_id']} "
-                            f"{row['target_label']}")
+                            f"{row['target_label']}{how}")
         logger.info(f"{PLUGIN_NAME}: Pinned EPG applied to {written} channel(s)")
 
         message = (f"Pinned EPG applied: applied {written}, already correct {summary['already_correct']}, "

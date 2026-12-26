@@ -20,6 +20,15 @@ channel on the guide it has:
    programmes (start and title); the lowest id is picked. Any other tie is skipped.
    A tie is never resolved by preferring the plain name: a plain entry can be a
    placeholder while its HD twin carries the real schedule.
+
+A second pass (``decide_by_id``) runs only for a channel the name pass left without a
+guide, and only against the sources named for it. It starts from the guide ID (tvg_id)
+the M3U provider put on the channel. Provider IDs can be wrong (a TNT Sports channel
+carried the ID of Good News TV, measured 2026-11-28), so an equal ID is never enough:
+the names must also be equal, a country code on the channel must equal the country in
+the ID, a country code on the entry must equal that country too, and the Pacific and
+West markers must agree. A channel name with no country code takes the country of its
+ID. Checks 1, 5 and 6 apply unchanged.
 """
 from __future__ import annotations
 
@@ -33,6 +42,9 @@ COUNTRY_CODES = {"CA": "CA", "UK": "UK", "GB": "UK", "US": "US", "AU": "AU", "NZ
 
 AUTO_OUTCOMES = ("auto_fill", "auto_tie_skipped", "auto_no_match", "auto_no_listings",
                  "auto_has_guide", "auto_other_dummy")
+# Outcomes of the name pass that the guide ID pass may improve on.
+ID_PASS_OUTCOMES = ("auto_tie_skipped", "auto_no_match", "auto_no_listings")
+ID_DETAIL = "matched by guide ID"
 
 _RANK_RE = re.compile(r"^\s*\d+\s+")
 _CODES = "|".join(sorted(COUNTRY_CODES))
@@ -47,6 +59,11 @@ _LEAD_QUALITY_RE = re.compile(r"^(?:(?:HEVC|FHD|UHD|HD|SD|4K)\s+)+(?=\S)")
 _SOURCE_RE = re.compile(rf"(?<![A-Za-z])({_CODES})(?![a-z])")
 _REGION_RE = re.compile(r"(?i)\b(pacific|west)\b|\((w|p)\)")
 _REGION_WORD = {"w": "west", "p": "pacific"}
+# The country at the end of a guide ID: "hbo.us", "TSN.1.ca2", "WLTX-DT.us_locals1@es_all".
+_TVG_COUNTRY_RE = re.compile(r"(?i)\.([a-z]{2})\d*(?:_[a-z0-9]+)?(?:@.*)?$")
+# "Cinemax (East)" is the plain feed. Only the form in parentheses is removed: a bare
+# "East" can be part of a name ("BBC News Middle East").
+_EAST_RE = re.compile(r"(?i)\(\s*east\s*\)")
 
 
 def channel_country(name: str) -> tuple[str | None, str]:
@@ -146,6 +163,11 @@ def decide(channel, index, listings_of: Callable, normalize, replace_source_id) 
         row["outcome"] = "auto_no_match"
         row["detail"] = "no guide entry with this exact name in the auto-fill sources and country"
         return row
+    return _choose(row, found, listings_of)
+
+
+def _choose(row, found, listings_of) -> dict:
+    """The listings and tie checks, shared by the name pass and the guide ID pass."""
     live = []
     for entry in found:
         listings = listings_of(entry)
@@ -167,4 +189,68 @@ def decide(channel, index, listings_of: Callable, normalize, replace_source_id) 
     row["target_label"] = _label(chosen)
     if len(live) > 1:
         row["detail"] = f"{len(live)} entries list the same programmes; lowest id picked"
+    return row
+
+
+# ---- the guide ID pass -----------------------------------------------------
+
+def tvg_id_country(tvg_id) -> str | None:
+    """The country code a guide ID ends with, or None when it carries none we know."""
+    found = _TVG_COUNTRY_RE.search(str(tvg_id or ""))
+    return COUNTRY_CODES.get(found.group(1).upper()) if found else None
+
+
+def build_id_index(entries) -> dict:
+    """{tvg_id: [entry, ...]}. Entries without a tvg_id are left out."""
+    index: dict = {}
+    for entry in entries:
+        if entry.get("tvg_id"):
+            index.setdefault(entry["tvg_id"], []).append(entry)
+    return index
+
+
+def _confirm_key(name, normalize) -> str:
+    """The name reduced to letters, digits and "+", so "Drive In" equals "Drive-In"."""
+    key = autofill_key(_EAST_RE.sub(" ", str(name or "")), normalize)
+    return "".join(c for c in key if c.isalnum() or c == "+")
+
+
+def id_candidates(channel, id_index, normalize) -> list:
+    """Entries with the channel's own guide ID whose name confirms it."""
+    tvg_id = channel.get("tvg_id")
+    found = id_index.get(tvg_id, ()) if tvg_id else ()
+    if not found:
+        return []
+    code = channel_country(channel["name"])[0]
+    id_code = tvg_id_country(tvg_id)
+    if code is not None and id_code != code:
+        return []
+    key = _confirm_key(channel["name"], normalize)
+    markers = region_markers(channel["name"])
+    return [e for e in found if key and _confirm_key(e.get("name"), normalize) == key
+            and channel_country(e.get("name"))[0] in (None, id_code)
+            and region_markers(e.get("name")) == markers]
+
+
+def needed_id_entries(channels, id_index, normalize, replace_source_id) -> list:
+    """Every entry whose listings the guide ID pass must read."""
+    return [entry for channel in channels if not guide_gate(channel, replace_source_id)
+            for entry in id_candidates(channel, id_index, normalize)]
+
+
+def decide_by_id(channel, id_index, listings_of: Callable, normalize, replace_source_id) -> dict:
+    """The guide ID outcome for one channel, in the same form as ``decide``."""
+    row = {"outcome": "", "target_epg_id": None, "target_label": "", "detail": ""}
+    gate = guide_gate(channel, replace_source_id)
+    if gate:
+        row["outcome"] = gate
+        return row
+    found = id_candidates(channel, id_index, normalize)
+    if not found:
+        row["outcome"] = "auto_no_match"
+        row["detail"] = "no guide entry with this channel's guide ID and name in the guide ID sources"
+        return row
+    _choose(row, found, listings_of)
+    if row["outcome"] == "auto_fill":
+        row["detail"] = "; ".join(part for part in (ID_DETAIL, row["detail"]) if part)
     return row

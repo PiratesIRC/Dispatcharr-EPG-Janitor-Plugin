@@ -334,14 +334,16 @@ def test_pinned_groups_that_match_nothing_are_refused(inst, plugin_impl, monkeyp
 
 
 class _Override:
-    def __init__(self, name=None, epg_data_id=None):
+    def __init__(self, name=None, epg_data_id=None, tvg_id=None):
         self.name = name
+        self.tvg_id = tvg_id
         self.epg_data_id = epg_data_id
 
 
 class _Chan:
     def __init__(self, cid, name, override=None):
         self.id, self.name, self.epg_data_id, self.epg_data = cid, name, None, None
+        self.tvg_id = f"stored{cid}.ca"
         self._override = override
 
     @property
@@ -355,7 +357,7 @@ def test_the_scope_reads_the_override_name_and_guide_the_ui_shows(inst, plugin_i
     # DR-012: a ChannelOverride's name is what the operator sees, so it is what is matched.
     model = MagicMock()
     model.objects.select_related.return_value.filter.return_value = [
-        _Chan(1, "stored name", _Override(name="CA: TSN 3")),
+        _Chan(1, "stored name", _Override(name="CA: TSN 3", tvg_id="tsn3.ca")),
         _Chan(2, "CA: TSN 1"),
         _Chan(3, "CA: CNN", _Override(epg_data_id=55)),
     ]
@@ -365,6 +367,7 @@ def test_the_scope_reads_the_override_name_and_guide_the_ui_shows(inst, plugin_i
     assert rows[1]["name"] == "CA: TSN 3"
     assert rows[2]["name"] == "CA: TSN 1" and rows[2]["override_epg_id"] is None
     assert rows[3]["override_epg_id"] == 55
+    assert [rows[i]["tvg_id"] for i in (1, 2, 3)] == ["tsn3.ca", "stored2.ca", "stored3.ca"]
     assert model.objects.select_related.call_args.args[-1] == "override"
 
 
@@ -499,7 +502,8 @@ def test_the_pinned_settings_sit_under_their_own_heading(plugin_module):
             break
         under.append(fid)
     assert under == ["pinned_epg_groups", "pinned_epg_accounts", "pinned_epg_map",
-                     "pinned_autofill_sources", "pinned_autofill_dummy_source"]
+                     "pinned_autofill_sources", "pinned_autofill_id_sources",
+                     "pinned_autofill_dummy_source"]
 
 
 def test_the_pinned_settings_appear_in_the_034_form_under_the_section(plugin_module):

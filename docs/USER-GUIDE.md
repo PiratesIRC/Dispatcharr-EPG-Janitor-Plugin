@@ -42,6 +42,7 @@ and installation.
 | Pinned M3U Accounts | textarea | *(empty)* | Comma-separated M3U account names. A refresh of one of these accounts applies the pinned map again. Exact name, case-insensitive. |
 | Pinned EPG Map (JSON) | textarea | *(empty)* | JSON object of channel name to rule. A malformed map is reported as an error and changes nothing. See [Pinned EPG rules](#pinned-epg-rules). |
 | Auto-fill Guide Sources | textarea (pick list on 0.34) | *(empty)* | EPG source IDs the pinned auto-fill may take a guide from. Empty turns the auto-fill off. See [Automatic fill](#automatic-fill). |
+| Auto-fill Guide ID Sources | textarea (pick list on 0.34) | *(empty)* | EPG source IDs, usually your M3U provider's own guide. A pinned channel that got no guide by name gets the entry with its own guide ID (tvg_id) when the name agrees. Empty turns this off. See [Matching by guide ID](#matching-by-guide-id). |
 | Auto-fill May Replace Dummy Source ID | textarea | *(empty)* | The dummy source the auto channel sync puts on the pinned channels. The auto-fill writes only to a channel with no guide or a guide from this source. Empty means only channels with no guide. |
 | Delete CSV Exports Older Than (Days) | number | `0` | Housekeeping for the CSV files this plugin writes to `/data/exports/`. After each export, this plugin's own exports older than this many days are deleted. `0` keeps every file, so nothing is removed unless you ask for it. The file just written is never deleted and at least one file always survives. Only files named `epg_janitor_*.csv` are considered, because that directory is shared with other plugins. 🗑️ Clear Exports ignores this setting and deletes them all. |
 
@@ -53,9 +54,10 @@ There is one further setting group, the EPG Freshness Watchdog, documented in
 [its own section](#epg-freshness-watchdog).
 
 On Dispatcharr 0.34 and later the settings form is drawn in collapsible
-sections, and seven text settings become pick lists or a table: Channel Profile
+sections, and nine text settings become pick lists or a table: Channel Profile
 Names, Channel Groups, Ignore Groups, EPG Sources to Match, Heal Fallback EPG
-Sources, the watchdog's excluded sources and Custom Channel Aliases. A pick list
+Sources, the watchdog's excluded sources, Auto-fill Guide Sources, Auto-fill Guide ID
+Sources and Custom Channel Aliases. A pick list
 accepts only the entries it offers, so the four group and source lists offer
 every current name, one pattern per name prefix (`US:*` for `US: ABC`, `guru-*`
 for `guru-US`: the text before the first `:`, `|` or `-`, when that is 1 to 12
@@ -205,6 +207,26 @@ passes. Any failed check leaves the channel on the guide it has.
    one lists the same programmes for the next 24 hours; the lowest entry id is picked.
    Otherwise the channel is skipped. The plain name is never preferred, because a plain
    entry can carry only a placeholder while its HD twin carries the real schedule.
+
+#### Matching by guide ID
+
+Some M3U providers put a guide ID (tvg_id) on each channel and supply a guide that uses the
+same IDs. When **Auto-fill Guide ID Sources** is set, Apply makes a second pass over the
+channels that still have no guide after the checks above, including those skipped for a
+tie. It uses the entry with the same guide ID as the channel, but only when all of these
+are true:
+
+- The names are equal after the same cleaning, ignoring spaces and punctuation other than
+  `+`. Provider IDs can be wrong, so an equal ID alone is never enough.
+- When the channel name starts with a country code, the ID ends with the same country
+  (`hbo.us` for `US: HBO`). A channel name with no country code takes the country of its
+  ID. An entry whose own name starts with a different country code is refused.
+- Both names carry the same Pacific or West marker, or neither does. `(East)` counts as
+  the plain feed.
+- Checks 1, 5 and 6 above pass.
+
+The log line for such a channel ends with `by guide ID`, and the preview's detail column
+says `matched by guide ID`.
 
 Pinned rules and the auto-fill read a channel the way the channel list shows it: when a
 channel override sets a name or a group, that name is matched and that group decides

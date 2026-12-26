@@ -55,8 +55,8 @@ def _entry(eid, name, source_id, source_name, tvg_id=None):
             "source_id": source_id, "source_name": source_name}
 
 
-def _chan(cid, name, epg_id=None, source_id=None, source_type=None):
-    return {"id": cid, "name": name, "epg_id": epg_id, "epg_label": "",
+def _chan(cid, name, epg_id=None, source_id=None, source_type=None, tvg_id=""):
+    return {"id": cid, "name": name, "epg_id": epg_id, "epg_label": "", "tvg_id": tvg_id,
             "epg_source_id": source_id, "epg_source_type": source_type}
 
 
@@ -206,6 +206,91 @@ def test_with_no_replaceable_dummy_only_channels_without_a_guide_are_eligible(au
 
 
 # --------------------------------------------------------------------------- #
+# The second pass: the channel's own guide ID, confirmed by the name
+# --------------------------------------------------------------------------- #
+
+def _decide_id(auto, normalize, channel, entries, listings, replace_source=50):
+    return auto.decide_by_id(channel, auto.build_id_index(entries), lambda e: listings.get(e["id"]),
+                             normalize, replace_source_id=replace_source)
+
+
+@pytest.mark.parametrize("tvg_id, code", [
+    ("espn.us", "US"), ("cp24.ca", "CA"), ("skysportsnews.uk", "UK"), ("elevensports1.pt", "PT"),
+    ("Cinemax.Classics.us2@es_all", "US"), ("WLTX-DT.us_locals1@es_all", "US"),
+    ("TSN.CA", "CA"), ("cinemax.mx", None), ("400477", None), ("", None), (None, None),
+])
+def test_the_country_is_read_from_a_guide_id(auto, tvg_id, code):
+    assert auto.tvg_id_country(tvg_id) == code
+
+
+# Channel names, their guide IDs and the entry names are from the live group, 2026-12-26.
+@pytest.mark.parametrize("name, tvg_id, entry_name", [
+    ("US: HBO", "hbo.us", "HBO"),
+    ("CA: CP24", "cp24.ca", "Cp24"),
+    ("US: Fox Sports 1", "foxsports1.us", "Fox Sports 1"),
+    ("US: Cinemax (East)", "cinemax.us", "Cinemax"),
+    ("US Disney XD (West) (H)", "disneyxdwest.us", "Disney XD West"),
+    ("UK: TNT Sports 1", "tntsports1.uk", "TNT Sports 1"),
+    ("PT: ELEVEN SPORTS 1 FHD", "elevensports1.pt", "Eleven Sports 1"),
+    ("US: MGM+ Drive In", "MGM+.Drive-In.us2@es_all", "MGM+ Drive-In"),
+    ("US: HBO", "hbo.us", "US: HBO"),
+    # No country in the channel name: the provider's ID supplies it.
+    ("HEVC FHD Sky Sports Cricket", "skysportscricket.uk", "Sky Sports Cricket"),
+])
+def test_a_guide_id_with_a_matching_name_is_filled(auto, normalize, name, tvg_id, entry_name):
+    row = _decide_id(auto, normalize, _chan(1, name, 7, 50, "dummy", tvg_id),
+                     [_entry(900, entry_name, 48, "ipt", tvg_id)], {900: SHOW})
+    assert row["outcome"] == "auto_fill"
+    assert row["target_epg_id"] == 900
+    assert "guide ID" in row["detail"]
+
+
+@pytest.mark.parametrize("name, tvg_id, entry_name", [
+    # The provider's wrong ID measured 2026-11-28: the reason the name is checked at all.
+    ("UK: TNT SPORT 1 HD", "Good.News.TV.uk", "Good News TV"),
+    ("(NZ) SKY Sport 8 Premier League (D)", "skysportpremierleague.nz", "Sky Sport Premier League"),
+    ("US ESPN 1 (A)", "espn.us", "ESPN"),
+    # The ID names another country than the channel, or none.
+    ("US: Cinemax", "cinemax.uk", "Cinemax"),
+    ("US: Cinemax", "cinemax.mx", "Cinemax"),
+    # The entry's own name carries another country than the channel, or than the ID.
+    ("CA: ESPN", "espn.ca", "US: ESPN"),
+    ("ESPN", "espn.ca", "US: ESPN"),
+    # East and West are not interchangeable, in either direction.
+    ("US: Disney XD (West)", "disneyxd.us", "Disney XD"),
+    ("US: HBO", "hbo.us", "HBO West"),
+    ("US: HBO", "hbo.us", "HBO (Pacific)"),
+    # "East" outside parentheses can be part of the name.
+    ("US: BBC News Middle East", "bbcnews.us", "BBC News Middle"),
+    ("US: Disney", "disney.us", "Disney+"),
+])
+def test_a_guide_id_whose_name_or_country_disagrees_is_refused(auto, normalize, name, tvg_id, entry_name):
+    row = _decide_id(auto, normalize, _chan(1, name, 7, 50, "dummy", tvg_id),
+                     [_entry(900, entry_name, 48, "ipt", tvg_id)], {900: SHOW})
+    assert row["outcome"] == "auto_no_match"
+    assert row["target_epg_id"] is None
+
+
+def test_the_guide_id_must_be_equal_and_not_empty(auto, normalize):
+    entries = [_entry(900, "HBO", 48, "ipt", "hbo.us")]
+    for tvg_id in ("", None, "hbo2.us"):
+        row = _decide_id(auto, normalize, _chan(1, "US: HBO", 7, 50, "dummy", tvg_id), entries, {900: SHOW})
+        assert row["outcome"] == "auto_no_match"
+
+
+def test_a_guide_id_match_keeps_the_gate_listings_and_tie_rules(auto, normalize):
+    entry = _entry(900, "HBO", 48, "ipt", "hbo.us")
+    twin = _entry(901, "HBO", 49, "other", "hbo.us")
+    ok = _chan(1, "US: HBO", 7, 50, "dummy", "hbo.us")
+    other_dummy = _chan(1, "US: HBO", 7, 18, "dummy", "hbo.us")
+    assert _decide_id(auto, normalize, other_dummy, [entry], {900: SHOW})["outcome"] == "auto_other_dummy"
+    assert _decide_id(auto, normalize, ok, [entry], {900: ()})["outcome"] == "auto_no_listings"
+    assert _decide_id(auto, normalize, ok, [entry], {})["outcome"] == "auto_no_listings"
+    assert _decide_id(auto, normalize, ok, [entry, twin], {900: SHOW, 901: OTHER})["outcome"] == "auto_tie_skipped"
+    assert _decide_id(auto, normalize, ok, [entry, twin], {900: SHOW, 901: SHOW})["target_epg_id"] == 900
+
+
+# --------------------------------------------------------------------------- #
 # Reading listings from a cached XMLTV file
 # --------------------------------------------------------------------------- #
 
@@ -282,10 +367,11 @@ class Seams:
         return {"channels_updated": len(associations), "programs_queued": 0}
 
 
-def _settings(pinned_map=None, sources="51, 35", dummy="50"):
+def _settings(pinned_map=None, sources="51, 35", dummy="50", id_sources=""):
     return {"pinned_epg_groups": "Hot", "pinned_epg_accounts": "ipt-hot",
             "pinned_epg_map": json.dumps(pinned_map or {}),
-            "pinned_autofill_sources": sources, "pinned_autofill_dummy_source": dummy}
+            "pinned_autofill_sources": sources, "pinned_autofill_id_sources": id_sources,
+            "pinned_autofill_dummy_source": dummy}
 
 
 @pytest.fixture
@@ -307,6 +393,8 @@ def seams(inst, monkeypatch):
             i: seam.sources[i] for i in ids if i in seam.sources})
         monkeypatch.setattr(inst, "_autofill_entries", lambda ids: [
             e for e in seam.entries if e["source_id"] in ids])
+        monkeypatch.setattr(inst, "_autofill_id_entries", lambda ids, tvg_ids: [
+            e for e in seam.entries if e["source_id"] in ids and e["tvg_id"] in tvg_ids])
         monkeypatch.setattr(inst, "_autofill_listings_lookup", lambda entries, lg, now=None: (
             lambda e: seam.listings.get(e["id"])))
         monkeypatch.setattr(inst, "_batch_set_epg", seam.write)
@@ -411,6 +499,65 @@ def test_a_second_apply_while_one_runs_does_nothing(inst, seams, plugin_impl):
     assert "already running" in result["message"]
 
 
+ID_SOURCES = {51: ("epgshare-CA", True), 35: ("guru-UK", True), 48: ("ipt", True)}
+ID_CHANNELS = [
+    _chan(1, "CA: TSN 3", 7001, 50, "dummy", "tsn3.ca"),
+    _chan(2, "UK: Sky Sports F1", 7002, 50, "dummy", "skysportsf1.uk"),
+    _chan(5, "US: HBO", 7005, 50, "dummy", "hbo.us"),
+    _chan(6, "UK: TNT SPORT 1 HD", 7006, 50, "dummy", "Good.News.TV.uk"),
+]
+ID_ENTRIES = [*ENTRIES, _entry(801, "TSN 3", 48, "ipt", "tsn3.ca"),
+              _entry(802, "Sky Sports F1", 48, "ipt", "skysportsf1.uk"),
+              _entry(805, "HBO", 48, "ipt", "hbo.us"),
+              _entry(806, "Good News TV", 48, "ipt", "Good.News.TV.uk")]
+ID_LISTINGS = {**LISTINGS, 801: SHOW, 802: SHOW, 805: SHOW, 806: SHOW}
+
+
+def test_the_id_pass_fills_what_the_name_pass_left_and_never_replaces_its_choice(inst, seams):
+    seam = seams(ID_CHANNELS, ID_ENTRIES, ID_LISTINGS, sources=ID_SOURCES)
+    log = MagicMock()
+    result = inst.apply_pinned_epg_action(_settings(id_sources="48"), log)
+    assert seam.writes == [{"channel_id": 1, "epg_data_id": 422510}, {"channel_id": 2, "epg_data_id": 802},
+                           {"channel_id": 5, "epg_data_id": 805}]
+    assert "auto-filled 3" in result["message"]
+    lines = [c.args[0] for c in log.info.call_args_list if "auto-filled '" in c.args[0]]
+    assert sum("by guide ID" in line for line in lines) == 2
+
+
+def test_the_id_pass_is_off_when_its_setting_is_empty(inst, seams):
+    seam = seams(ID_CHANNELS, ID_ENTRIES, ID_LISTINGS, sources=ID_SOURCES)
+    inst.apply_pinned_epg_action(_settings(), MagicMock())
+    assert seam.writes == [{"channel_id": 1, "epg_data_id": 422510}]
+
+
+def test_the_id_pass_works_with_no_name_sources(inst, seams):
+    seam = seams(ID_CHANNELS, ID_ENTRIES, ID_LISTINGS, sources=ID_SOURCES)
+    inst.apply_pinned_epg_action(_settings(sources="", id_sources="48"), MagicMock())
+    assert [w["epg_data_id"] for w in seam.writes] == [801, 802, 805]
+
+
+def test_an_inactive_id_source_is_skipped_with_a_warning(inst, seams):
+    seam = seams(ID_CHANNELS, ID_ENTRIES, ID_LISTINGS, sources={**ID_SOURCES, 48: ("ipt", False)})
+    log = MagicMock()
+    inst.apply_pinned_epg_action(_settings(id_sources="48"), log)
+    assert seam.writes == [{"channel_id": 1, "epg_data_id": 422510}]
+    assert any("48 ipt" in c.args[0] for c in log.warning.call_args_list)
+
+
+def test_a_channel_override_guide_blocks_the_id_pass_too(inst, seams):
+    channel = {**ID_CHANNELS[2], "override_epg_id": 5}
+    seam = seams([channel], ID_ENTRIES, ID_LISTINGS, sources=ID_SOURCES)
+    inst.apply_pinned_epg_action(_settings(id_sources="48"), MagicMock())
+    assert seam.writes == []
+
+
+def test_a_malformed_id_source_setting_is_an_error_and_writes_nothing(inst, seams):
+    seam = seams(ID_CHANNELS, ID_ENTRIES, ID_LISTINGS, sources=ID_SOURCES)
+    result = inst.apply_pinned_epg_action(_settings(id_sources="ipt"), MagicMock())
+    assert seam.writes == []
+    assert "Auto-fill Guide ID Sources" in result["error"]
+
+
 # --------------------------------------------------------------------------- #
 # Declarations
 # --------------------------------------------------------------------------- #
@@ -424,13 +571,14 @@ def test_the_auto_fill_settings_sit_in_the_pinned_section(plugin_module):
             break
         under.append(fid)
     assert under == ["pinned_epg_groups", "pinned_epg_accounts", "pinned_epg_map",
-                     "pinned_autofill_sources", "pinned_autofill_dummy_source"]
+                     "pinned_autofill_sources", "pinned_autofill_id_sources",
+                     "pinned_autofill_dummy_source"]
 
 
 def test_the_manifest_declares_the_auto_fill_settings_like_the_class(manifest, plugin_module):
     class_by_id = {f["id"]: f for f in build_bare_plugin(plugin_module).fields}
     manifest_by_id = {f["id"]: f for f in manifest["fields"]}
-    for fid in ("pinned_autofill_sources", "pinned_autofill_dummy_source"):
+    for fid in ("pinned_autofill_sources", "pinned_autofill_id_sources", "pinned_autofill_dummy_source"):
         assert manifest_by_id[fid] == class_by_id[fid]
 
 
@@ -447,3 +595,13 @@ def test_the_034_form_offers_the_pool_as_a_source_pick_list(plugin_module):
     assert values["99"] == "99 - (not found)"
     assert epgj.legacy_settings({"pinned_autofill_source_list": ["51", "35"]})[
         "pinned_autofill_sources"] == "51, 35"
+
+
+def test_the_034_form_offers_the_id_sources_as_a_source_pick_list(plugin_module):
+    epgj = importlib.import_module(plugin_module.__name__ + ".epgj_fields")
+    flat = build_bare_plugin(plugin_module).fields
+    form = epgj.build_form(flat, {"pinned_autofill_id_sources": "48"}, (), [(48, "ipt")], ())
+    field = next(f for f in form if f.get("id") == "pinned_autofill_id_source_list")
+    assert field["type"] == "multiselect"
+    assert field["default"] == ["48"]
+    assert epgj.legacy_settings({"pinned_autofill_id_source_list": ["48"]})["pinned_autofill_id_sources"] == "48"

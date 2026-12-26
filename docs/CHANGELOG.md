@@ -7,6 +7,16 @@ Versions use a `1.26.{DDD}{HHMM}` string: day-of-year plus 24-hour local time.
 The [Releases page](https://github.com/PiratesIRC/Dispatcharr-EPG-Janitor-Plugin/releases)
 carries the downloadable archive for each.
 
+## 1.26.3602026 (2026-12-26)
+
+### Added
+
+- **Pinned EPG can also match by the provider's guide ID.** A new setting, Auto-fill Guide ID Sources, names EPG sources, usually the guide your M3U provider supplies. A pinned channel that got no guide by name gets the entry with its own guide ID, but only when the names agree too, any country code on the channel or the entry agrees with the ID, and the entry lists programmes in the next 24 hours. Empty, the default, keeps this off.
+
+### Removed
+
+- **The plugin no longer reports usage.** It sends no work totals and no random install id anywhere, and the setting for it is gone. Counts kept in files on your own machine stay.
+
 ## 1.26.3322055 (2026-11-28)
 
 ### Added

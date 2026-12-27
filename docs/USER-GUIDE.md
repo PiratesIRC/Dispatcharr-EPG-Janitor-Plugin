@@ -225,8 +225,19 @@ are true:
   the plain feed.
 - Checks 1, 5 and 6 above pass.
 
+A US local station is matched by its callsign, because the guide names it `WLWT-DT` and the
+channel is named `US: NBC 5 Cincinnati (WLWT)`. The channel must carry one callsign in
+brackets, the guide ID and the guide entry must carry the same callsign, and the channel
+name must name the same network that the plugin's station list gives for that station. The
+network is checked because a provider can put a station's ID on another network's channel:
+`US CW 10 (WIS) Columbia` can carry the ID of WIS, which is an NBC station. Subchannels
+such as `WLWT-DT2` are never used, and a channel marked Pacific, `(West)`, `(W)` or `(P)`
+is left alone. The list is the shipped `US_channels.json`; a station
+it does not name is left alone. A Canadian callsign in brackets, as in
+`CA: CTV Toronto (CFTO)`, is ignored and the rest of the name is compared.
+
 The log line for such a channel ends with `by guide ID`, and the preview's detail column
-says `matched by guide ID`.
+says `matched by guide ID`, or `matched by guide ID, callsign and network`.
 
 Pinned rules and the auto-fill read a channel the way the channel list shows it: when a
 channel override sets a name or a group, that name is matched and that group decides

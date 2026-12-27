@@ -74,6 +74,28 @@ def _get_listings_reader():
     return _listings_reader
 
 
+# The shipped channel list that names each US station's network ("WLWT-DT (NBC)").
+STATION_LIST_FILE = "US_channels.json"
+_station_networks_cache = None
+
+
+def _get_station_networks(logger):
+    """{callsign: networks} read once per process. An unreadable list is a warning and an
+    empty result: local stations are then not matched by callsign, and all else still runs."""
+    global _station_networks_cache
+    if _station_networks_cache is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), STATION_LIST_FILE)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                channels = json.load(handle)["channels"]
+            _station_networks_cache = pinned_autofill.station_networks(c.get("channel_name") for c in channels)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning(f"{PLUGIN_NAME}: station list {path} could not be read ({exc}); "
+                           f"local stations are not matched by callsign")
+            return {}
+    return _station_networks_cache
+
+
 def _apply_lock_supported():
     return fcntl is not None
 
@@ -275,7 +297,7 @@ class Plugin:
     """Dispatcharr EPG Janitor Plugin"""
 
     name = "EPG Janitor"
-    version = "1.26.3602026"
+    version = "1.26.3611438"
     description = "Scan for channels with EPG assignments but no program data. Auto-match EPG to channels using OTA and regular channel data."
 
     # Where CSV exports are written, and how this plugin's own exports are
@@ -359,7 +381,7 @@ class Plugin:
          "placeholder": "{\"NBC Columbia\": 17, \"CityTV Toronto\": {\"tvg_id\": \"CityTV.ca\", \"source\": \"guru-CA\"}}",
          "help_text": "JSON object of channel name to rule. A rule is an EPG entry id (a number), {\"epg_data_id\": N}, or {\"tvg_id\": \"...\", \"source\": \"optional source name or id\"}. A tvg_id held by more than one source needs the source. A malformed map is an error and changes nothing."},
         {"id": "pinned_autofill_sources", "label": "Auto-fill Guide Sources", "type": "text", "default": "", "placeholder": "e.g. 51, 35", "help_text": "Comma-separated EPG source IDs. When set, a pinned channel with no map rule gets a guide automatically, but only when exactly one entry in these sources has the same name after tags are removed, comes from a source whose name carries the channel's country code, and lists programmes in the next 24 hours. HD and SD twins are accepted only when they list the same programmes. Empty turns the auto-fill off. A source whose cached guide file is over 600 MB is not read."},
-        {"id": "pinned_autofill_id_sources", "label": "Auto-fill Guide ID Sources", "type": "text", "default": "", "placeholder": "e.g. 48", "help_text": "Comma-separated EPG source IDs, usually the guide your M3U provider supplies. Used only for a pinned channel that Auto-fill Guide Sources gave no guide. The channel gets the entry in these sources with the same guide ID (tvg_id) as the channel, but only when the names also match after tags are removed, the ID ends with the channel's country when the channel name starts with a country code, Pacific and West markers agree, and the entry lists programmes in the next 24 hours. Empty turns this off. A source whose cached guide file is over 600 MB is not read."},
+        {"id": "pinned_autofill_id_sources", "label": "Auto-fill Guide ID Sources", "type": "text", "default": "", "placeholder": "e.g. 48", "help_text": "Comma-separated EPG source IDs, usually the guide your M3U provider supplies. Used only for a pinned channel that Auto-fill Guide Sources gave no guide. The channel gets the entry in these sources with the same guide ID (tvg_id) as the channel, but only when the names also match after tags are removed, the ID ends with the channel's country when the channel name starts with a country code, Pacific and West markers agree, and the entry lists programmes in the next 24 hours. A US local station with its callsign in brackets, such as (WLWT), is matched by that callsign and its network instead of by its name. Empty turns this off. A source whose cached guide file is over 600 MB is not read."},
         {"id": "pinned_autofill_dummy_source", "label": "Auto-fill May Replace Dummy Source ID", "type": "text", "default": "", "placeholder": "e.g. 50", "help_text": "The ID of the dummy EPG source the auto channel sync puts on the pinned channels. The auto-fill writes only to a channel with no guide or a guide from this source. A channel on any other dummy source is left alone and named in a warning in the log. Empty means only channels with no guide are filled."},
         {"id": "_section_watchdog", "label": "EPG Freshness Watchdog", "type": "info",
          "description": "An optional background job. Every few hours it checks each active EPG source and, if one is errored or its guide is about to run dry, triggers Dispatcharr's own refresh and records what it did as a System Event. It never edits channels. It is off by default, and turning it on is not enough on its own: click ✅ Validate once afterwards, which is what arms the schedule."},
@@ -3432,18 +3454,22 @@ class Plugin:
                            f"dummy guide, which it never replaces: {shown}")
 
     def _pinned_autofill_by_id(self, logger, pairs, source_ids, normalize, replace_id):
-        """The second pass: the channel's own guide ID, confirmed by its name. A row changes
+        """The second pass: the channel's own guide ID, confirmed by its name, or for a US
+        local station by its callsign and network. A row changes
         only when this pass finds a guide, so the name pass's reason stays otherwise."""
         tvg_ids = {ch["tvg_id"] for ch, _ in pairs if ch.get("tvg_id")}
         if not source_ids or not tvg_ids:
             return
         index = pinned_autofill.build_id_index(self._autofill_id_entries(source_ids, tvg_ids))
-        needed = pinned_autofill.needed_id_entries([ch for ch, _ in pairs], index, normalize, replace_id)
+        stations = any(pinned_autofill.bracket_callsign(ch["name"]) for ch, _ in pairs)
+        networks = _get_station_networks(logger) if stations else {}
+        needed = pinned_autofill.needed_id_entries(
+            [ch for ch, _ in pairs], index, normalize, replace_id, networks)
         if not needed:
             return
         lookup = self._autofill_listings_lookup(needed, logger)
         for ch, row in pairs:
-            decision = pinned_autofill.decide_by_id(ch, index, lookup, normalize, replace_id)
+            decision = pinned_autofill.decide_by_id(ch, index, lookup, normalize, replace_id, networks)
             if decision["outcome"] == "auto_fill":
                 row.update(decision)
 

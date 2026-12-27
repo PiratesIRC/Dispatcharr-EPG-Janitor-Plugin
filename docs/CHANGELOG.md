@@ -7,6 +7,17 @@ Versions use a `1.26.{DDD}{HHMM}` string: day-of-year plus 24-hour local time.
 The [Releases page](https://github.com/PiratesIRC/Dispatcharr-EPG-Janitor-Plugin/releases)
 carries the downloadable archive for each.
 
+## 1.26.3611438 (2026-12-27)
+
+### Added
+
+- **Auto-fill Guide ID Sources also gives US local stations a guide.** A channel such as `US: NBC 5 Cincinnati (WLWT)` gets the guide entry `WLWT-DT` when the callsign in brackets, the provider's guide ID and the entry all name the same station, and the network in the channel name is the one the plugin's station list gives for it. A CW channel that carries an NBC station's ID is left alone.
+- **A Canadian callsign in brackets no longer blocks a guide ID match.** `CA: CTV Toronto (CFTO)` now matches the entry `CTV Toronto`.
+
+### Fixed
+
+- **A damaged guide file no longer stops Apply Pinned EPG.** A corrupt compressed file or one with an unknown text encoding is named in a warning and skipped, and the other sources are still used. A programme with an impossible date is skipped on its own.
+
 ## 1.26.3602026 (2026-12-26)
 
 ### Added

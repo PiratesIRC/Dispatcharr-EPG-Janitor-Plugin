@@ -23,7 +23,8 @@ YIELD_EVERY = 5000  # elements between pauses, so a gevent worker is never held
 
 
 def parse_xmltv_time(text: str) -> datetime | None:
-    """"20261128170000 +0000" (offset optional) as an aware UTC datetime, or None."""
+    """"20261128170000 +0000" (offset optional) as an aware UTC datetime, or None when
+    the text is not a date or the offset moves it outside the years Python can hold."""
     text = str(text or "").strip()
     try:
         base = datetime.strptime(text[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
@@ -32,7 +33,10 @@ def parse_xmltv_time(text: str) -> datetime | None:
     rest = text[14:].strip()
     if len(rest) == 5 and rest[0] in "+-" and rest[1:].isdigit():
         offset = timedelta(hours=int(rest[1:3]), minutes=int(rest[3:5]))
-        base = base - offset if rest[0] == "+" else base + offset
+        try:
+            base = base - offset if rest[0] == "+" else base + offset
+        except OverflowError:
+            return None
     return base
 
 
@@ -96,8 +100,11 @@ class ListingsReader:
             ids = wanted | (cached[1] if cached and cached[0] == version else frozenset())
             try:
                 parsed = _parse(path, ids, now)
-            except (OSError, ET.ParseError, EOFError, ValueError) as exc:
-                self.logger.warning(f"Guide file {path} could not be parsed ({exc}); its entries are not used")
+            except Exception as exc:
+                # A damaged file fails in many ways (zlib.error, EOFError, ParseError, LookupError
+                # for an unknown encoding), and none of them may stop the run for the other sources.
+                self.logger.warning(f"Guide file {path} could not be parsed "
+                                    f"({type(exc).__name__}: {exc}); its entries are not used")
                 return None
             self._cache[path] = (version, ids, now, parsed)
         end = now + WINDOW

@@ -29,6 +29,14 @@ the names must also be equal, a country code on the channel must equal the count
 the ID, a country code on the entry must equal that country too, and the Pacific and
 West markers must agree. A channel name with no country code takes the country of its
 ID. Checks 1, 5 and 6 apply unchanged.
+
+A US local station is confirmed by its callsign instead, because its entry is named
+"WLWT-DT" and its channel "NBC 5 Cincinnati (WLWT)". The callsign in brackets must equal
+the one in the guide ID and in the entry name, and the network in the channel name must
+be the only network the shipped station list gives that station. The network matters:
+"CW 10 (WIS)" carried the ID of WIS, an NBC station, whose second feed is the CW one
+(measured 2026-12-27). Subchannels, and feeds marked Pacific or
+West, are never matched.
 """
 from __future__ import annotations
 
@@ -45,6 +53,7 @@ AUTO_OUTCOMES = ("auto_fill", "auto_tie_skipped", "auto_no_match", "auto_no_list
 # Outcomes of the name pass that the guide ID pass may improve on.
 ID_PASS_OUTCOMES = ("auto_tie_skipped", "auto_no_match", "auto_no_listings")
 ID_DETAIL = "matched by guide ID"
+STATION_DETAIL = ID_DETAIL + ", callsign and network"
 
 _RANK_RE = re.compile(r"^\s*\d+\s+")
 _CODES = "|".join(sorted(COUNTRY_CODES))
@@ -64,6 +73,26 @@ _TVG_COUNTRY_RE = re.compile(r"(?i)\.([a-z]{2})\d*(?:_[a-z0-9]+)?(?:@.*)?$")
 # "Cinemax (East)" is the plain feed. Only the form in parentheses is removed: a bare
 # "East" can be part of a name ("BBC News Middle East").
 _EAST_RE = re.compile(r"(?i)\(\s*east\s*\)")
+
+# ---- local stations. All of these read upper case callsigns only.
+# "(WLWT)", "(WNET-DT)" or "(WOLO   COLUMBIA, SOUTH CAROLINA)" in a channel name.
+# "(WOAI D2)" names a second feed and does not match.
+_BRACKET_CALLSIGN_RE = re.compile(r"\(\s*([KW][A-Z]{2,3})(?:-?(?:TV|DT|LD|CD|LP))?(?!\s+D[A-Z]*\d)(?:\s[^()]*)?\)")
+# The main feed's guide ID: "WLWT-DT.us_locals1@es_all". "WLWT-DT2..." and
+# "WCVB.Satellite.ca2" are other feeds and do not match.
+_ID_CALLSIGN_RE = re.compile(r"^([KW][A-Z]{2,3})(?:-(?:TV|DT|LD|CD|LP))?\.(?:us|ca)\d*(?:_[a-z0-9]+)?(?:@.*)?$")
+_ENTRY_CALLSIGN_RE = re.compile(r"^([KW][A-Z]{2,3})(?:-(?:TV|DT|LD|CD|LP))?$")
+# A Pacific or West feed of a station. A bare "West" is a city name ("West Palm Beach").
+_STATION_REGION_RE = re.compile(r"(?i)\bpacific\b|\(\s*(?:west|w|p)\s*\)")
+# A main feed in the shipped station list: "WLWT-DT (NBC)".
+_LIST_STATION_RE = re.compile(r"^([KW][A-Z]{2,3})(?:-(?:TV|DT|LD|CD|LP))? \(([^()]+)\)$")
+# A network word in a channel name, with the spelling the station list uses.
+_NETWORK_RE = re.compile(r"(?i)(?<![a-z])(ABC|CBS|NBC|FOX|CW|PBS|ION|MY|MYTV|MYNET|MYNETWORKTV|"
+                         r"TELEMUNDO|UNIVISION|UNIMAS)(?![a-z])")
+_NETWORK_CODES = {"MY": "MNT", "MYTV": "MNT", "MYNET": "MNT", "MYNETWORKTV": "MNT",
+                  "TELEMUNDO": "TELE", "UNIVISION": "UNI", "CWPLUS": "CW"}
+# Canadian callsigns, as in "CTV Toronto (CFTO)".
+_CA_CALLSIGN_RE = re.compile(r"\(\s*C[A-Z]{3}\s*\)")
 
 
 def channel_country(name: str) -> tuple[str | None, str]:
@@ -211,8 +240,46 @@ def build_id_index(entries) -> dict:
 
 def _confirm_key(name, normalize) -> str:
     """The name reduced to letters, digits and "+", so "Drive In" equals "Drive-In"."""
-    key = autofill_key(_EAST_RE.sub(" ", str(name or "")), normalize)
+    text = _EAST_RE.sub(" ", str(name or ""))
+    if channel_country(text)[0] == "CA":
+        text = _CA_CALLSIGN_RE.sub(" ", text)
+    key = autofill_key(text, normalize)
     return "".join(c for c in key if c.isalnum() or c == "+")
+
+
+def station_networks(names) -> dict:
+    """{callsign: {network, ...}} for the main feeds in the shipped station list, whose
+    names look like "WLWT-DT (NBC)"."""
+    out: dict = {}
+    for name in names:
+        found = _LIST_STATION_RE.match(str(name or ""))
+        if found and not found.group(2).endswith(" Feed"):
+            network = found.group(2).upper()
+            out.setdefault(found.group(1), set()).add(_NETWORK_CODES.get(network, network))
+    return out
+
+
+def bracket_callsign(name) -> str | None:
+    """The one US callsign written in brackets in a channel name, else None."""
+    found = set(_BRACKET_CALLSIGN_RE.findall(str(name or "")))
+    return found.pop() if len(found) == 1 else None
+
+
+def station_candidates(channel, id_index, networks) -> list:
+    """Entries with the channel's own guide ID, confirmed by callsign and network."""
+    callsign = bracket_callsign(channel["name"])
+    id_station = _ID_CALLSIGN_RE.match(str(channel.get("tvg_id") or ""))
+    if callsign is None or not id_station or id_station.group(1) != callsign:
+        return []
+    code, rest = channel_country(channel["name"])
+    if code not in (None, "US") or _STATION_REGION_RE.search(rest):
+        return []
+    named = {_NETWORK_CODES.get(n.upper(), n.upper())
+             for n in _NETWORK_RE.findall(_BRACKET_CALLSIGN_RE.sub(" ", rest))}
+    if len(named) != 1 or networks.get(callsign) != named:
+        return []
+    return [e for e in id_index.get(channel["tvg_id"], ())
+            if (found := _ENTRY_CALLSIGN_RE.match(str(e.get("name") or ""))) and found.group(1) == callsign]
 
 
 def id_candidates(channel, id_index, normalize) -> list:
@@ -232,25 +299,33 @@ def id_candidates(channel, id_index, normalize) -> list:
             and region_markers(e.get("name")) == markers]
 
 
-def needed_id_entries(channels, id_index, normalize, replace_source_id) -> list:
+def needed_id_entries(channels, id_index, normalize, replace_source_id, networks=None) -> list:
     """Every entry whose listings the guide ID pass must read."""
     return [entry for channel in channels if not guide_gate(channel, replace_source_id)
-            for entry in id_candidates(channel, id_index, normalize)]
+            for entry in (id_candidates(channel, id_index, normalize)
+                          or station_candidates(channel, id_index, networks or {}))]
 
 
-def decide_by_id(channel, id_index, listings_of: Callable, normalize, replace_source_id) -> dict:
-    """The guide ID outcome for one channel, in the same form as ``decide``."""
+def decide_by_id(channel, id_index, listings_of: Callable, normalize, replace_source_id, networks=None) -> dict:
+    """The guide ID outcome for one channel, in the same form as ``decide``.
+
+    networks is the result of ``station_networks``; without it no local station is matched
+    by its callsign."""
     row = {"outcome": "", "target_epg_id": None, "target_label": "", "detail": ""}
     gate = guide_gate(channel, replace_source_id)
     if gate:
         row["outcome"] = gate
         return row
+    how = ID_DETAIL
     found = id_candidates(channel, id_index, normalize)
+    if not found:
+        how = STATION_DETAIL
+        found = station_candidates(channel, id_index, networks or {})
     if not found:
         row["outcome"] = "auto_no_match"
         row["detail"] = "no guide entry with this channel's guide ID and name in the guide ID sources"
         return row
     _choose(row, found, listings_of)
     if row["outcome"] == "auto_fill":
-        row["detail"] = "; ".join(part for part in (ID_DETAIL, row["detail"]) if part)
+        row["detail"] = "; ".join(part for part in (how, row["detail"]) if part)
     return row

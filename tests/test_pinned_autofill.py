@@ -271,6 +271,99 @@ def test_a_guide_id_whose_name_or_country_disagrees_is_refused(auto, normalize, 
     assert row["target_epg_id"] is None
 
 
+# --------------------------------------------------------------------------- #
+# Local stations: the guide ID confirmed by callsign and network
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture(scope="session")
+def networks(auto):
+    return auto.station_networks([
+        "WIS (NBC)", "WIS-DT (NBC)", "WIS-DT2 (CW)", "WLWT-DT (NBC)", "WOLO-DT (ABC)", "WRTV (ABC)",
+        "WBFF-DT (FOX)", "WBFF-DT2 (MNT)", "WBFF-DT2 (SD Feed) (MNT)", "KTVU-DT (FOX)", "WCVB-DT (ABC)",
+        "KRNV-DT (NBC)", "KRNV (ROARTV)", "KTMW-DT (TELE)", "KVCW-DT (CW)", "KVCW-DT2 (MNT)",
+        "KDIN-DT (PBS)", "KDIN (SD Feed)", "WQCW-DT (CWPLUS)", "WPTV-DT (NBC)", "NFL on WISC", ""])
+
+
+def _decide_station(auto, normalize, networks, name, tvg_id, entry_name):
+    return auto.decide_by_id(
+        _chan(1, name, 7, 50, "dummy", tvg_id), auto.build_id_index([_entry(900, entry_name, 48, "ipt", tvg_id)]),
+        lambda e: SHOW, normalize, 50, networks)
+
+
+def test_station_networks_reads_main_feeds_only(networks):
+    assert networks["WBFF"] == {"FOX"}
+    assert networks["WQCW"] == {"CW"}
+    assert networks["KDIN"] == {"PBS"}
+    assert networks["KRNV"] == {"NBC", "ROARTV"}
+    assert "WISC" not in networks
+
+
+# Names and IDs measured on the provider's list, 2026-12-27.
+@pytest.mark.parametrize("name, tvg_id, entry_name", [
+    ("US NBC 10 (WIS) Columbia (H)", "WIS-DT.us_locals1@es_all", "WIS-DT"),
+    ("US: NBC 5 Cincinnati (WLWT)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: ABC 6 Indianapolis (WRTV)", "WRTV-DT.us_locals1@es_all", "WRTV-DT"),
+    ("US : ABC (WOLO   COLUMBIA, SOUTH CAROLINA)", "WOLO-DT.us_locals1@es_all", "WOLO-DT"),
+    ("US FOX2 (KTVU) San Francisco (A)", "KTVU-LD.us_locals1@es_all", "KTVU-LD"),
+    ("US Telemundo 20 (KTMW) Salt Lake City (A)", "KTMW-DT.us_locals1@es_all", "KTMW-DT"),
+    ("US CW 4 (WQCW) Portsmouth (H)", "WQCW-DT.us_locals1@es_all", "WQCW-DT"),
+    # The callsign names one station, so the country in the ID and "West" in a city do not matter.
+    ("US ABC 5 (WCVB) Boston (A)", "WCVB-DT.ca2@es_all", "WCVB-DT"),
+    ("US NBC 5 (WPTV) West Palm Beach (A)", "WPTV-DT.us_locals1@es_all", "WPTV-DT"),
+])
+def test_a_local_station_is_filled_by_callsign_and_network(auto, normalize, networks, name, tvg_id, entry_name):
+    row = _decide_station(auto, normalize, networks, name, tvg_id, entry_name)
+    assert row["outcome"] == "auto_fill"
+    assert row["detail"].startswith(auto.ID_DETAIL)
+    assert "callsign" in row["detail"]
+
+
+@pytest.mark.parametrize("name, tvg_id, entry_name", [
+    # The provider puts the NBC station's ID on its CW channel, and FOX's on its MyTV channel.
+    ("US CW 10 (WIS) Columbia (H)", "WIS-DT.us_locals1@es_all", "WIS-DT"),
+    ("US mytv 45 (WBFF) Baltimore (A)", "WBFF-DT.us_locals1@es_all", "WBFF-DT"),
+    # Subchannels are never used, on the ID or on the entry.
+    ("US: MY Las Vegas (KVCW)", "KVCW-DT2.us_locals1@es_all", "KVCW-DT2"),
+    ("US: CW Las Vegas (KVCW)", "KVCW-DT.us_locals1@es_all", "KVCW-DT2"),
+    ("US NBC 35 (WLWT D2) Cincinnati (A)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    # The ID or the entry names another station.
+    ("US: NBC 5 Cincinnati (WLWT)", "WIS-DT.us_locals1@es_all", "WIS-DT"),
+    ("US: NBC 5 Cincinnati (WLWT)", "WLWT-DT.us_locals1@es_all", "WIS-DT"),
+    ("US ABC 5 (WCVB) Boston", "WCVB.Satellite.ca2@es_all", "WCVB"),
+    # No network, two networks, two callsigns, an unknown station, two known networks.
+    ("US: Channel 5 Cincinnati (WLWT)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: NBC CW 5 Cincinnati (WLWT)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: NBC (WLWT) (WIS)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: NBC 9 (KZZZ)", "KZZZ-DT.us_locals1@es_all", "KZZZ-DT"),
+    ("US: NBC 4 Reno (KRNV)", "KRNV-DT.us_locals1@es_all", "KRNV-DT"),
+    # A feed marked Pacific or West does not follow the station's own schedule.
+    ("US: NBC 5 Cincinnati (WLWT) Pacific", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: NBC 5 Cincinnati (WLWT) (W)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: NBC 5 Cincinnati (WLWT) (P)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: NBC (West) (WLWT)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    # Another country, or a callsign that is not in brackets.
+    ("CA: NBC 5 Cincinnati (WLWT)", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+    ("US: NBC 5 WLWT Cincinnati", "WLWT-DT.us_locals1@es_all", "WLWT-DT"),
+])
+def test_a_station_whose_callsign_or_network_disagrees_is_refused(
+        auto, normalize, networks, name, tvg_id, entry_name):
+    assert _decide_station(auto, normalize, networks, name, tvg_id, entry_name)["outcome"] == "auto_no_match"
+
+
+def test_without_station_data_no_callsign_match_is_made(auto, normalize):
+    row = _decide_station(auto, normalize, {}, "US: NBC 5 Cincinnati (WLWT)", "WLWT-DT.us_locals1@es_all", "WLWT-DT")
+    assert row["outcome"] == "auto_no_match"
+
+
+def test_a_canadian_callsign_in_brackets_does_not_block_the_name(auto, normalize):
+    def outcome(name, tvg_id, entry_name):
+        return _decide_id(auto, normalize, _chan(1, name, 7, 50, "dummy", tvg_id),
+                          [_entry(900, entry_name, 48, "ipt", tvg_id)], {900: SHOW})["outcome"]
+    assert outcome("CA: CTV Toronto (CFTO)", "ctvtoronto.ca", "CTV Toronto") == "auto_fill"
+    assert outcome("CA: CTV Ottawa (CJOH)", "ctvtoronto.ca", "CTV Toronto") == "auto_no_match"
+    assert outcome("US: Toronto (CFTO)", "toronto.us", "Toronto") == "auto_no_match"
+
+
 def test_the_guide_id_must_be_equal_and_not_empty(auto, normalize):
     entries = [_entry(900, "HBO", 48, "ipt", "hbo.us")]
     for tvg_id in ("", None, "hbo2.us"):
@@ -339,6 +432,37 @@ def test_a_missing_or_broken_file_gives_no_listings(listings_mod, tmp_path):
     bad = tmp_path / "bad.xml"
     bad.write_text("<tv><programme", encoding="utf-8")
     assert reader.listings(str(bad), {"A"}, NOW) is None
+
+
+def _corrupt_gzip():
+    data = bytearray(gzip.compress(_xmltv(
+        [("A", "20261128170000 +0000", "20261128203000 +0000", f"Show {i}") for i in range(500)]).encode()))
+    data[15] ^= 0xFF
+    data[20] ^= 0xFF
+    return bytes(data)
+
+
+@pytest.mark.parametrize("content", [
+    _corrupt_gzip(),
+    b"<?xml version='1.0' encoding='bogus'?><tv></tv>",
+    b"",
+], ids=["corrupt gzip data", "unknown encoding", "empty"])
+def test_a_damaged_file_is_reported_and_never_raises(listings_mod, tmp_path, content):
+    path = tmp_path / "damaged.xml"
+    path.write_bytes(content)
+    log = MagicMock()
+    reader = listings_mod.ListingsReader(max_bytes=10_000_000, logger=log)
+    assert reader.listings(str(path), {"A"}, NOW) is None
+    assert "damaged.xml" in log.warning.call_args.args[0]
+
+
+def test_an_impossible_date_skips_that_programme_only(listings_mod, tmp_path):
+    path = tmp_path / "51.xml"
+    path.write_text(_xmltv([("A", "00010101000000 +0500", "00010101000000 +0500", "Too early"),
+                            ("A", "99991231235959 -0500", "99991231235959 -0500", "Too late"),
+                            ("A", "20261128170000 +0000", "20261128203000 +0000", "Show")]), encoding="utf-8")
+    reader = listings_mod.ListingsReader(max_bytes=10_000_000, logger=MagicMock())
+    assert reader.listings(str(path), {"A"}, NOW) == {"A": (("20261128170000", "Show"),)}
 
 
 def test_a_second_read_of_an_unchanged_file_uses_the_cache(listings_mod, tmp_path, monkeypatch):
@@ -534,6 +658,29 @@ def test_the_id_pass_works_with_no_name_sources(inst, seams):
     seam = seams(ID_CHANNELS, ID_ENTRIES, ID_LISTINGS, sources=ID_SOURCES)
     inst.apply_pinned_epg_action(_settings(sources="", id_sources="48"), MagicMock())
     assert [w["epg_data_id"] for w in seam.writes] == [801, 802, 805]
+
+
+def test_apply_fills_a_local_station_from_the_shipped_station_list(inst, seams):
+    channels = [_chan(1, "US: NBC 5 Cincinnati (WLWT)", 7001, 50, "dummy", "WLWT-DT.us_locals1@es_all"),
+                _chan(2, "US CW 10 (WIS) Columbia (H)", 7002, 50, "dummy", "WIS-DT.us_locals1@es_all")]
+    entries = [_entry(901, "WLWT-DT", 48, "ipt", "WLWT-DT.us_locals1@es_all"),
+               _entry(902, "WIS-DT", 48, "ipt", "WIS-DT.us_locals1@es_all")]
+    seam = seams(channels, entries, {901: SHOW, 902: SHOW}, sources=ID_SOURCES)
+    inst.apply_pinned_epg_action(_settings(id_sources="48"), MagicMock())
+    assert seam.writes == [{"channel_id": 1, "epg_data_id": 901}]
+
+
+def test_an_unreadable_station_list_is_a_warning_and_other_channels_are_filled(inst, seams, plugin_impl, monkeypatch):
+    monkeypatch.setattr(plugin_impl, "_station_networks_cache", None)
+    monkeypatch.setattr(plugin_impl, "STATION_LIST_FILE", "no_such_file.json")
+    channels = [_chan(1, "US: NBC 5 Cincinnati (WLWT)", 7001, 50, "dummy", "WLWT-DT.us_locals1@es_all"),
+                ID_CHANNELS[2]]
+    entries = [*ID_ENTRIES, _entry(901, "WLWT-DT", 48, "ipt", "WLWT-DT.us_locals1@es_all")]
+    seam = seams(channels, entries, {**ID_LISTINGS, 901: SHOW}, sources=ID_SOURCES)
+    log = MagicMock()
+    inst.apply_pinned_epg_action(_settings(id_sources="48"), log)
+    assert [w["channel_id"] for w in seam.writes] == [5]
+    assert any("no_such_file.json" in c.args[0] for c in log.warning.call_args_list)
 
 
 def test_an_inactive_id_source_is_skipped_with_a_warning(inst, seams):

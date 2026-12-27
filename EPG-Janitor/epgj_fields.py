@@ -115,7 +115,7 @@ NEW_FIELDS = {
     },
     "pinned_autofill_id_source_list": {
         "label": "Auto-fill Guide ID Sources",
-        "help_text": "EPG sources, usually the guide your M3U provider supplies. Used only for a pinned channel that Auto-fill Guide Sources gave no guide. The channel gets the entry in these sources with the same guide ID (tvg_id) as the channel, but only when the names also match after tags are removed, the ID ends with the channel's country when the channel name starts with a country code, Pacific and West markers agree, and the entry lists programmes in the next 24 hours. Leave empty to turn this off. A source whose cached guide file is over 600 MB is not read. The list is read when the plugin loads: after adding a source, press the refresh control on the Plugins page to see it here.",
+        "help_text": "EPG sources, usually the guide your M3U provider supplies. Used only for a pinned channel that Auto-fill Guide Sources gave no guide. The channel gets the entry in these sources with the same guide ID (tvg_id) as the channel, but only when the names also match after tags are removed, the ID ends with the channel's country when the channel name starts with a country code, Pacific and West markers agree, and the entry lists programmes in the next 24 hours. A US local station with its callsign in brackets, such as (WLWT), is matched by that callsign and its network instead of by its name. Leave empty to turn this off. A source whose cached guide file is over 600 MB is not read. The list is read when the plugin loads: after adding a source, press the refresh control on the Plugins page to see it here.",
     },
     "custom_aliases_rows": {
         "label": "Custom Channel Aliases",
